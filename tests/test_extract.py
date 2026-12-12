@@ -1,4 +1,11 @@
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
 from setup_doctor import extract_commands
+from setup_doctor.extract import extract_commands_with_fallback
+from setup_doctor.cli import app
 
 
 def test_extracts_commands_from_install_section() -> None:
@@ -46,13 +53,78 @@ echo done
 
 def test_returns_no_commands_without_relevant_heading() -> None:
     readme = """\
-# Usage
+# Overview
+The project is installed elsewhere.
+"""
+
+    assert extract_commands(readme) == []
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "Install",
+        "Setup",
+        "Getting Started",
+        "Quickstart",
+        "Running",
+        "Run Locally",
+        "Usage",
+        "Development",
+        "Dependencies",
+        "Requirements",
+        "Build",
+        "How to Run",
+        "Prerequisites",
+    ],
+)
+def test_accepts_additional_setup_headings_case_insensitively(heading: str) -> None:
+    readme = f"## {heading.upper()}\n\n```sh\necho setup\n```\n"
+
+    assert extract_commands(readme) == ["echo setup"]
+
+
+def test_falls_back_to_shell_blocks_outside_matching_headings() -> None:
+    readme = """\
+# Examples
 ```bash
 pip install example
 ```
 """
 
-    assert extract_commands(readme) == []
+    commands, used_fallback = extract_commands_with_fallback(readme)
+
+    assert commands == ["pip install example"]
+    assert used_fallback
+
+
+def test_matching_heading_blocks_take_precedence_over_fallback_blocks() -> None:
+    readme = """\
+# Usage
+```sh
+echo usage
+```
+# Examples
+```sh
+echo example
+```
+"""
+
+    assert extract_commands(readme) == ["echo usage"]
+
+
+def test_extract_cli_notes_shell_blocks_outside_install_sections(tmp_path: Path) -> None:
+    readme = tmp_path / "README.md"
+    readme.write_text(
+        "# Examples\n```sh\necho outside\n```\n",
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(app, ["extract", str(readme)])
+
+    assert result.exit_code == 0
+    assert "found outside an install section" in result.stdout
+    assert "echo outside" in result.stdout
 
 
 def test_collects_commands_from_multiple_code_blocks_in_order() -> None:
@@ -87,6 +159,9 @@ pip install package
 def test_ignores_unsupported_languages_and_nested_heading_scope() -> None:
     readme = """\
 # Install
+```bash
+pip install core
+```
 ```python
 print("not a shell command")
 ```
@@ -94,10 +169,10 @@ print("not a shell command")
 ```bash
 pip install package
 ```
-# Usage
+# Reference
 ```bash
 run-app
 ```
 """
 
-    assert extract_commands(readme) == ["pip install package"]
+    assert extract_commands(readme) == ["pip install core", "pip install package"]
