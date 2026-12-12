@@ -3,6 +3,7 @@
 import io
 import os
 import re
+import shlex
 import socket
 import tarfile
 import tempfile
@@ -10,14 +11,18 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
+from importlib.metadata import version
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import docker
 import requests
 import typer
 from dulwich import errors as dulwich_errors
 from dulwich import porcelain
+from pathspec import PathSpec
 
 from setup_doctor.diagnose import Diagnosis, diagnose
 
@@ -41,7 +46,20 @@ _SKIPPED_DIRECTORIES = {
     "venv",
     "node_modules",
     "__pycache__",
+    "media",
 }
+_MAX_REPOSITORY_FILE_BYTES = 5 * 1024 * 1024
+_ALWAYS_IGNORED_FILES = PathSpec.from_lines(
+    "gitignore",
+    [
+        ".env",
+        ".env.*",
+        "*.pem",
+        "*.key",
+        "*.sqlite3",
+        "db.sqlite3",
+    ],
+)
 
 
 @dataclass
@@ -62,9 +80,162 @@ class StepResult:
     output_tail: str = ""
 
 
+@dataclass
+class RunResult:
+    steps: list[StepResult]
+    completed: bool
+
+
 def is_long_running_command(command: str) -> bool:
     """Return whether a command is a known server or watch-mode command."""
     return any(pattern.search(command) for pattern in _LONG_RUNNING_PATTERNS)
+
+
+def _directory_aliases(directory: str) -> set[str]:
+    normalized = directory.strip().rstrip("/")
+    if normalized.startswith("./"):
+        normalized = normalized[2:]
+    aliases = {normalized} if normalized else set()
+    basename = Path(normalized).name
+    if basename:
+        aliases.add(basename)
+    return aliases
+
+
+def _repo_name(repo: str) -> str:
+    parsed = urlsplit(repo)
+    repo_path = parsed.path or repo.rsplit(":", maxsplit=1)[-1]
+    name = Path(repo_path.rstrip("/")).name
+    return name[:-4] if name.endswith(".git") else name
+
+
+def _clone_directory(command: str) -> Optional[str]:
+    if re.search(r"&&|\|\||[;|]", command):
+        return None
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    if len(parts) < 3 or parts[:2] != ["git", "clone"]:
+        return None
+
+    index = 2
+    options_with_values = {
+        "-b",
+        "-c",
+        "-o",
+        "--branch",
+        "--config",
+        "--depth",
+        "--filter",
+        "--origin",
+        "--upload-pack",
+    }
+    while index < len(parts) and parts[index].startswith("-"):
+        if parts[index] in options_with_values:
+            index += 2
+        else:
+            index += 1
+    if index >= len(parts):
+        return None
+    if index + 1 < len(parts):
+        return parts[index + 1]
+
+    parsed = urlsplit(parts[index])
+    clone_path = parsed.path or parts[index].rsplit(":", maxsplit=1)[-1]
+    directory = Path(clone_path.rstrip("/")).name
+    return directory[:-4] if directory.endswith(".git") else directory
+
+
+def _cd_directory(command: str) -> Optional[str]:
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    if len(parts) == 2 and parts[0] == "cd":
+        return parts[1]
+    return None
+
+
+def _contains_root_removal(command: str) -> bool:
+    try:
+        parts = shlex.split(command.replace("\\\n", " "))
+    except ValueError:
+        return bool(
+            re.search(
+                r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:--\s+)?/(?:\s|$|[;&|])",
+                command,
+            )
+        )
+    for index, part in enumerate(parts[:-1]):
+        if part != "rm":
+            continue
+        option_index = index + 1
+        while option_index < len(parts) and parts[option_index] == "--":
+            option_index += 1
+        if option_index >= len(parts):
+            continue
+        option = parts[option_index]
+        if not option.startswith("-") or "r" not in option or "f" not in option:
+            continue
+        path_index = option_index + 1
+        if path_index < len(parts) and parts[path_index] == "--":
+            path_index += 1
+        if path_index < len(parts) and parts[path_index] == "/":
+            return True
+    return False
+
+
+def _is_unsafe_command(command: str) -> bool:
+    if _contains_root_removal(command):
+        return True
+    patterns = (
+        r"(?:^|[\n;&|]\s*)git\s+(?:commit|push)\b",
+        r"(?:^|[\n;&|]\s*)rm\s+-[^\s]*[rf][^\s]*\b",
+        r"(?:^|[\n;&|]\s*)sudo\b",
+        r"(?:^|[\n;&|]\s*)docker\s+run\b",
+        r"\bcurl\b[^;\n]*\|\s*(?:sh|bash)\b",
+    )
+    return any(re.search(pattern, command, re.IGNORECASE) for pattern in patterns)
+
+
+def plan_steps(
+    commands: list[str],
+    repo: Optional[str] = None,
+    run_servers: bool = False,
+    allow_unsafe: bool = False,
+) -> list[StepResult]:
+    """Mark known skipped commands before creating a Docker container."""
+    steps = [StepResult(command=command) for command in commands]
+    repo_aliases = _directory_aliases(_repo_name(repo)) if repo is not None else set()
+    next_cd_aliases: set[str] = set()
+
+    for step in steps:
+        status: Optional[str] = None
+        if repo is not None and next_cd_aliases:
+            cd_directory = _cd_directory(step.command)
+            if cd_directory is not None and (
+                _directory_aliases(cd_directory) & next_cd_aliases
+            ):
+                status = "SKIPPED (repo already provided)"
+            next_cd_aliases = set()
+
+        if status is None and repo is not None:
+            clone_directory = _clone_directory(step.command)
+            if clone_directory is not None:
+                status = "SKIPPED (repo already provided)"
+                next_cd_aliases = repo_aliases | _directory_aliases(clone_directory)
+
+        if status is None and _is_unsafe_command(step.command):
+            if _contains_root_removal(step.command) or not allow_unsafe:
+                status = "SKIPPED (unsafe or not a setup step)"
+
+        if status is None and not run_servers and is_long_running_command(step.command):
+            status = "SKIPPED (long running)"
+
+        if status is not None:
+            step.status = status
+    return steps
 
 
 class DockerUnavailableError(RuntimeError):
@@ -103,7 +274,7 @@ def _create_client() -> docker.DockerClient:
         ) from exc
 
 
-def _repository_archive(repo: str) -> tuple[bytes, int]:
+def _repository_archive(repo: str) -> tuple[bytes, int, int, int]:
     if repo.startswith(("https://", "http://")):
         try:
             with tempfile.TemporaryDirectory() as temporary_directory:
@@ -139,10 +310,6 @@ def _repository_archive(repo: str) -> tuple[bytes, int]:
         raise RepositoryError(f"Could not read repository {repo_path}: {exc}") from exc
 
 
-def _is_excluded_file(name: str) -> bool:
-    return name == ".env" or name.startswith(".env.") or name.endswith((".pem", ".key"))
-
-
 def _count_files(directory: Path) -> int:
     count = 0
     for root, directories, filenames in os.walk(directory, followlinks=False):
@@ -154,9 +321,17 @@ def _count_files(directory: Path) -> int:
     return count
 
 
-def _archive_directory(directory: Path) -> tuple[bytes, int]:
+def _archive_directory(directory: Path) -> tuple[bytes, int, int, int]:
     archive_buffer = io.BytesIO()
     skipped_files = 0
+    copied_files = 0
+    copied_bytes = 0
+    ignore_file = directory / ".gitignore"
+    ignored_paths = (
+        PathSpec.from_lines("gitignore", ignore_file.read_text(encoding="utf-8").splitlines())
+        if ignore_file.is_file()
+        else PathSpec.from_lines("gitignore", [])
+    )
     with tarfile.open(fileobj=archive_buffer, mode="w") as archive:
         for root, directories, filenames in os.walk(directory, followlinks=False):
             root_path = Path(root)
@@ -164,11 +339,13 @@ def _archive_directory(directory: Path) -> tuple[bytes, int]:
             for name in directories:
                 item = root_path / name
                 if item.is_symlink():
+                    skipped_files += _count_files(item)
                     continue
+                relative_path = item.relative_to(directory).as_posix()
                 if (
                     name in _SKIPPED_DIRECTORIES
-                    or name == ".env"
-                    or name.startswith(".env.")
+                    or _ALWAYS_IGNORED_FILES.match_file(relative_path + "/")
+                    or ignored_paths.match_file(relative_path + "/")
                 ):
                     skipped_files += _count_files(item)
                 else:
@@ -184,16 +361,25 @@ def _archive_directory(directory: Path) -> tuple[bytes, int]:
                 )
             for name in filenames:
                 item = root_path / name
-                if _is_excluded_file(name):
+                relative_path = item.relative_to(directory).as_posix()
+                if item.is_symlink():
                     skipped_files += 1
-                elif not item.is_symlink():
+                elif (
+                    _ALWAYS_IGNORED_FILES.match_file(relative_path)
+                    or ignored_paths.match_file(relative_path)
+                    or item.stat().st_size > _MAX_REPOSITORY_FILE_BYTES
+                ):
+                    skipped_files += 1
+                else:
                     archive.add(
                         item,
-                        arcname=item.relative_to(directory).as_posix(),
+                        arcname=relative_path,
                         recursive=False,
                     )
+                    copied_files += 1
+                    copied_bytes += item.stat().st_size
 
-    return archive_buffer.getvalue(), skipped_files
+    return archive_buffer.getvalue(), skipped_files, copied_files, copied_bytes
 
 
 def _output_text(output: object) -> str:
@@ -229,6 +415,7 @@ class _PersistentShell:
     def __init__(self, container: docker.models.containers.Container) -> None:
         self.container = container
         self.socket = None
+        self._socket_wrapper: Optional[object] = None
         self.buffer = ""
         self._last_diagnostic_output = ""
         token = uuid.uuid4().hex
@@ -238,19 +425,26 @@ class _PersistentShell:
         api = container.client.api
         exec_id = api.exec_create(
             container.id,
-            cmd=["/bin/bash", "--noprofile", "--norc", "-s"],
+            cmd=[
+                "/bin/bash",
+                "--noprofile",
+                "--norc",
+                "-c",
+                "stty -echo; "
+                f"printf '\\n{self.ready_marker}:ready\\n'; "
+                "exec /bin/bash --noprofile --norc -s",
+            ],
             stdin=True,
             stdout=True,
             stderr=True,
             tty=True,
             workdir="/work",
         )["Id"]
-        self.socket = api.exec_start(exec_id, tty=True, socket=True)
+        socket_wrapper = api.exec_start(exec_id, tty=True, socket=True)
+        self._socket_wrapper = socket_wrapper
+        self.socket = getattr(socket_wrapper, "_sock", socket_wrapper)
         try:
             self.socket.settimeout(None)
-            self.socket.sendall(
-                f"stty -echo; printf '\\n{self.ready_marker}:ready\\n'\n".encode()
-            )
             _, ready_status = self._read_until(
                 self.ready_marker,
                 timeout=10,
@@ -358,8 +552,15 @@ class _PersistentShell:
         )
 
     def close(self) -> None:
-        if self.socket is not None:
-            self.socket.close()
+        if self._socket_wrapper is not None:
+            response = getattr(self._socket_wrapper, "_response", None)
+            close = getattr(self._socket_wrapper, "close", None)
+            try:
+                if response is not None:
+                    response.close()
+            finally:
+                if close is not None:
+                    close()
 
 
 def _report_failure(
@@ -410,12 +611,21 @@ def _code_block(text: str) -> list[str]:
     return [f"{fence}text", text, fence]
 
 
-def _write_report(
+def write_report(
     report_path: Path,
     steps: list[StepResult],
     found_outside_section: bool = False,
+    run_completed: bool = False,
+    image: str = "unknown",
 ) -> None:
-    report_lines = ["# setup-doctor run report", ""]
+    report_lines = [
+        "# setup-doctor run report",
+        "",
+        f"- Image: `{image}`",
+        f"- Date: {datetime.now().astimezone().date().isoformat()}",
+        f"- setup-doctor version: {version('setup-doctor')}",
+        "",
+    ]
     if found_outside_section:
         report_lines.extend(
             [
@@ -432,12 +642,13 @@ def _write_report(
                 "",
                 *_code_block(step.command),
                 "",
+                f"- Duration: {step.elapsed:.2f}s",
+                "",
             ]
         )
-        if step.status != "Not run":
+        if step.status == "FAIL":
             report_lines.extend(
                 [
-                    f"- Duration: {step.elapsed:.2f}s",
                     f"- Exit code: {step.exit_code if step.exit_code is not None else 'unknown'}",
                     "",
                 ]
@@ -453,15 +664,15 @@ def _write_report(
             )
         elif step.status == "FAIL":
             report_lines.extend(["No known fix yet.", ""])
-        if step.status == "FAIL":
-            report_lines.extend(
-                [
-                    "**Last 20 lines of output:**",
-                    "",
-                    *_code_block(step.output_tail or "(no output)"),
-                    "",
-                ]
-            )
+        output_tail = "\n".join(step.output_tail.splitlines()[-15:])
+        report_lines.extend(
+            [
+                "**Last 15 lines of output:**",
+                "",
+                *_code_block(output_tail or "(no output)"),
+                "",
+            ]
+        )
 
     passed = sum(step.status == "PASS" for step in steps)
     failed = sum(step.status == "FAIL" for step in steps)
@@ -481,10 +692,14 @@ def _write_report(
             index for index, step in enumerate(steps, start=1) if step.status == "FAIL"
         )
         report_lines.append(f"Verdict: Setup breaks at step {failed_step}")
-    elif found_outside_section:
+    elif (
+        not run_completed
+        or found_outside_section
+        or not steps
+        or any(step.status.startswith("Not run") for step in steps)
+    ):
         report_lines.append(
-            "Verdict: Commands were found outside an install section; "
-            "this is not a setup pass."
+            "Verdict: Run did not complete. No verdict."
         )
     else:
         report_lines.append("Verdict: A newcomer could follow this README")
@@ -499,28 +714,55 @@ def run_commands(
     report_path: Optional[Path] = None,
     run_servers: bool = False,
     found_outside_section: bool = False,
-) -> list[StepResult]:
+    step_results: Optional[list[StepResult]] = None,
+    allow_unsafe: bool = False,
+) -> RunResult:
     """Run commands sequentially in one resource-limited container."""
-    steps = [StepResult(command=command) for command in commands]
+    planned_steps = plan_steps(
+        commands,
+        repo=repo,
+        run_servers=run_servers,
+        allow_unsafe=allow_unsafe,
+    )
+    steps = step_results if step_results is not None else planned_steps
+    if step_results is not None:
+        if len(step_results) != len(planned_steps):
+            raise ValueError("step_results must match the commands list.")
+        for step, planned_step in zip(step_results, planned_steps):
+            if step.status == "Not run" and planned_step.status != "Not run":
+                step.status = planned_step.status
     client: Optional[docker.DockerClient] = None
     container: Optional[docker.models.containers.Container] = None
     shell: Optional[_PersistentShell] = None
 
     for step in steps:
-        if not run_servers and is_long_running_command(step.command):
-            step.status = "SKIPPED (long running)"
-            typer.echo(f"[SKIPPED (long running)] {step.command}")
+        if step.status.startswith("SKIPPED"):
+            typer.echo(f"[{step.status}] {step.command}")
 
     if not any(step.status == "Not run" for step in steps):
         if report_path is not None:
-            _write_report(report_path, steps, found_outside_section)
-        return steps
+            write_report(
+                report_path,
+                steps,
+                found_outside_section,
+                run_completed=True,
+                image=image,
+            )
+        return RunResult(steps=steps, completed=True)
 
+    run_completed = False
     try:
         repo_archive: Optional[bytes] = None
         skipped_file_count = 0
+        copied_file_count = 0
+        copied_byte_count = 0
         if repo is not None:
-            repo_archive, skipped_file_count = _repository_archive(repo)
+            (
+                repo_archive,
+                skipped_file_count,
+                copied_file_count,
+                copied_byte_count,
+            ) = _repository_archive(repo)
         client = _create_client()
         try:
             client.images.pull(image)
@@ -530,21 +772,40 @@ def run_commands(
         try:
             container = client.containers.create(
                 image,
-                command=[
-                    "python",
-                    "-c",
-                    "import os, time; os.makedirs('/work', exist_ok=True); time.sleep(10**9)",
-                ],
+                command=["sleep", "infinity"],
                 mem_limit="1g",
                 nano_cpus=1_000_000_000,
                 privileged=False,
             )
             container.start()
-            if repo_archive is not None and not container.put_archive("/work", repo_archive):
-                raise RepositoryError("Docker could not copy the repository into /work.")
+            # /work cannot be the working directory until this command creates it.
+            mkdir_result = container.exec_run(
+                ["mkdir", "-p", "/work"],
+                workdir="/",
+            )
+            if mkdir_result.exit_code != 0:
+                details = _output_text(mkdir_result.output).strip()
+                raise DockerExecutionError(
+                    f"Could not create /work in the container: {details or 'mkdir failed'}"
+                )
+            if repo_archive is not None:
+                try:
+                    copied = container.put_archive("/work", repo_archive)
+                except docker.errors.DockerException as exc:
+                    raise RepositoryError(
+                        f"Could not copy the repo into the container.\nDocker details: {exc}"
+                    ) from exc
+                if not copied:
+                    raise RepositoryError(
+                        "Could not copy the repo into the container.\n"
+                        "Docker details: put_archive returned no success."
+                    )
             if repo is not None:
                 typer.echo(
-                    f"Skipped {skipped_file_count} files while copying the repository."
+                    f"Copied {copied_file_count} "
+                    f"{'file' if copied_file_count == 1 else 'files'} "
+                    f"({copied_byte_count} bytes); skipped {skipped_file_count} "
+                    f"{'file' if skipped_file_count == 1 else 'files'}."
                 )
         except RepositoryError:
             raise
@@ -557,7 +818,7 @@ def run_commands(
             raise DockerExecutionError(
                 f"Could not start the persistent container shell: {exc}"
             ) from exc
-        for step in steps:
+        for index, step in enumerate(steps):
             if step.status != "Not run":
                 continue
             started_at = time.monotonic()
@@ -573,6 +834,7 @@ def run_commands(
             if result.exit_code == 0:
                 step.status = "PASS"
                 step.exit_code = result.exit_code
+                step.output_tail = result.output
                 typer.echo(f"[PASS] {step.command} ({elapsed:.2f}s)")
                 continue
 
@@ -587,23 +849,40 @@ def run_commands(
                 timed_out=result.timed_out,
                 diagnostic_output=result.diagnostic_output,
             )
+            for blocked_step in steps[index + 1 :]:
+                if blocked_step.status == "Not run":
+                    blocked_step.status = f"Not run (blocked by step {index + 1})"
+                    typer.echo(
+                        f"[NOT RUN] {blocked_step.command} "
+                        f"(blocked by step {index + 1})"
+                    )
             break
-        return steps
+        run_completed = True
     finally:
         if shell is not None:
             try:
                 shell.close()
-            except OSError as exc:
+            except Exception as exc:
+                run_completed = False
                 typer.echo(f"Warning: could not close container shell: {exc}", err=True)
         if container is not None:
             try:
                 container.remove(force=True)
-            except docker.errors.DockerException as exc:
+            except Exception as exc:
+                run_completed = False
                 typer.echo(f"Warning: could not remove Docker container: {exc}", err=True)
         if client is not None:
             try:
                 client.close()
-            except docker.errors.DockerException as exc:
+            except Exception as exc:
+                run_completed = False
                 typer.echo(f"Warning: could not close Docker client: {exc}", err=True)
         if report_path is not None:
-            _write_report(report_path, steps, found_outside_section)
+            write_report(
+                report_path,
+                steps,
+                found_outside_section,
+                run_completed=run_completed,
+                image=image,
+            )
+    return RunResult(steps=steps, completed=run_completed)

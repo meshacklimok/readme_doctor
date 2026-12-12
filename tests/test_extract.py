@@ -51,6 +51,18 @@ echo done
     ]
 
 
+def test_joins_backslash_continuation_in_compound_command() -> None:
+    readme = """\
+# Install
+```sh
+python -m pip install . && \\
+  pytest
+```
+"""
+
+    assert extract_commands(readme) == ["python -m pip install . && pytest"]
+
+
 def test_returns_no_commands_without_relevant_heading() -> None:
     readme = """\
 # Overview

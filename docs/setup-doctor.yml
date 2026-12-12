@@ -1,0 +1,14 @@
+name: Check README setup
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  setup-doctor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: meshacklimok/readme_doctor@v1
+        with:
+          readme: README.md

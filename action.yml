@@ -1,0 +1,33 @@
+name: setup-doctor
+description: Run README setup commands in a disposable Docker container.
+inputs:
+  readme:
+    description: Path to the README file to check.
+    required: false
+    default: README.md
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install setup-doctor
+      shell: bash
+      run: python -m pip install "$GITHUB_ACTION_PATH"
+    - name: Check README setup
+      shell: bash
+      env:
+        README_PATH: ${{ inputs.readme }}
+      run: >-
+        setup-doctor run "$README_PATH" --repo "$GITHUB_WORKSPACE" --yes
+        --report setup-doctor-report.md --format json
+        --output setup-doctor-results.json
+    - name: Upload setup-doctor report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: setup-doctor-report
+        path: |
+          setup-doctor-report.md
+          setup-doctor-results.json
+        if-no-files-found: warn
