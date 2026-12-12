@@ -1,6 +1,7 @@
 """Command-line interface for setup-doctor."""
 
 import json
+import re
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -18,6 +19,8 @@ from setup_doctor.runner import (
     RunResult,
     StepResult,
     clean_docker_resources,
+    _mask_secrets,
+    _readme_improvements,
     plan_steps,
     run_commands,
     write_report,
@@ -28,6 +31,65 @@ _NO_COMMANDS_MESSAGE = (
     "No setup commands found. Nothing to test. "
     "Add an Installation section with code blocks."
 )
+_ENVIRONMENT_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _environment_variables(
+    assignments: Optional[list[str]],
+    env_file: Optional[Path],
+) -> dict[str, str]:
+    result: dict[str, str] = {}
+
+    def add_assignment(assignment: str, source: str) -> None:
+        if "=" not in assignment:
+            raise typer.BadParameter(
+                f"Expected KEY=VALUE in {source}.",
+                param_hint="--env" if source == "--env" else "--env-file",
+            )
+        key, value = assignment.split("=", maxsplit=1)
+        key = key.strip()
+        if not _ENVIRONMENT_KEY.fullmatch(key):
+            raise typer.BadParameter(
+                f"Invalid environment variable name in {source}; "
+                "use a name such as KEY=value.",
+                param_hint="--env" if source == "--env" else "--env-file",
+            )
+        result[key] = value.strip()
+
+    if env_file is not None:
+        if not env_file.is_file():
+            raise typer.BadParameter(
+                f"Environment file does not exist: {env_file}",
+                param_hint="--env-file",
+            )
+        try:
+            lines = env_file.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise typer.BadParameter(
+                f"Could not read environment file: {exc}",
+                param_hint="--env-file",
+            ) from exc
+        for line_number, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("export "):
+                stripped = stripped[len("export ") :]
+            try:
+                add_assignment(stripped, "--env-file")
+            except typer.BadParameter as exc:
+                raise typer.BadParameter(
+                    f"Invalid environment file line {line_number}: {exc.message}",
+                    param_hint="--env-file",
+                ) from exc
+            key = stripped.split("=", maxsplit=1)[0].strip()
+            value = result[key]
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                result[key] = value[1:-1]
+
+    for assignment in assignments or []:
+        add_assignment(assignment, "--env")
+    return result
 
 
 def _result_payload(
@@ -36,7 +98,10 @@ def _result_payload(
     found_outside_section: bool,
     run_completed: bool,
     no_commands: bool = False,
+    environment_names: Optional[list[str]] = None,
+    secrets: Optional[list[str]] = None,
 ) -> dict[str, object]:
+    secrets = secrets or []
     failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
     if no_commands:
         verdict = _NO_COMMANDS_MESSAGE
@@ -66,13 +131,22 @@ def _result_payload(
 
     return {
         "image": image,
+        "environment_variables": environment_names or [],
         "steps": [
             {
-                "command": step.command,
-                "status": step.status,
+                "command": _mask_secrets(step.command, secrets),
+                "status": (
+                    f"{step.status} (ran despite earlier failure)"
+                    if step.ran_despite_failure
+                    else step.status
+                ),
                 "duration": step.elapsed,
                 "exit_code": step.exit_code,
-                "output_tail": "\n".join(step.output_tail.splitlines()[-15:]),
+                "output_tail": _mask_secrets(
+                    "\n".join(step.output_tail.splitlines()[-15:]),
+                    secrets,
+                ),
+                "ran_despite_failure": step.ran_despite_failure,
                 "diagnosis": (
                     {
                         "title": step.diagnosis.title,
@@ -92,6 +166,7 @@ def _result_payload(
             "not_run": sum(step.status.startswith("Not run") for step in steps),
         },
         "verdict": verdict,
+        "what_to_fix_in_readme": _readme_improvements(steps),
     }
 
 
@@ -181,6 +256,11 @@ def _print_summary(
         typer.echo("Verdict: Run did not complete. No verdict.")
     else:
         typer.echo("Verdict: A newcomer could follow this README")
+    improvements = _readme_improvements(steps)
+    if improvements:
+        typer.echo("What to fix in your README:")
+        for improvement in improvements:
+            typer.echo(f"- {improvement}")
 
 
 @app.command()
@@ -196,6 +276,9 @@ def run(
     timeout: float = typer.Option(300, "--timeout"),
     total_timeout: Optional[float] = typer.Option(None, "--total-timeout"),
     cache: bool = typer.Option(False, "--cache"),
+    env: Optional[list[str]] = typer.Option(None, "--env"),
+    env_file: Optional[Path] = typer.Option(None, "--env-file"),
+    keep_going: bool = typer.Option(False, "--keep-going"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
     """Run extracted setup commands in a disposable Docker container."""
@@ -213,6 +296,9 @@ def run(
         )
     if not path.is_file():
         raise typer.BadParameter(f"File does not exist: {path}", param_hint="path")
+    environment = _environment_variables(env, env_file)
+    environment_names = list(environment)
+    secrets = list(environment.values())
 
     commands, found_outside_section = extract_commands_with_fallback(
         path.read_text(encoding="utf-8")
@@ -241,6 +327,8 @@ def run(
                     found_outside_section,
                     run_completed=False,
                     image=image,
+                    environment_names=environment_names,
+                    secrets=secrets,
                 )
                 with report.open("a", encoding="utf-8") as report_file:
                     report_file.write(f"\n{_NO_COMMANDS_MESSAGE}\n")
@@ -256,6 +344,8 @@ def run(
                 found_outside_section,
                 run_completed=False,
                 no_commands=True,
+                environment_names=environment_names,
+                secrets=secrets,
             )
             try:
                 _write_json(payload, output)
@@ -297,6 +387,12 @@ def run(
         f"total timeout: {total_timeout_label}):",
         err=json_mode,
     )
+    if environment_names:
+        typer.echo(
+            "Environment variables to pass: "
+            + ", ".join(environment_names),
+            err=json_mode,
+        )
     for index, step in enumerate(steps, start=1):
         skip_note = ""
         command = step.command
@@ -306,7 +402,11 @@ def run(
         elif step.status.startswith("SKIPPED"):
             reason = step.status[len("SKIPPED (") : -1]
             skip_note = f" [will be skipped: {reason}]"
-        typer.echo(f"{index}. {command}{skip_note}", err=json_mode)
+        typer.echo(
+            f"{index}. {_mask_secrets(command, secrets)}"
+            f"{_mask_secrets(skip_note, secrets)}",
+            err=json_mode,
+        )
 
     if not yes and not typer.confirm("Run these commands?", err=json_mode):
         steps = [StepResult(command=command) for command in commands]
@@ -318,9 +418,14 @@ def run(
                     found_outside_section,
                     run_completed=False,
                     image=image,
+                    environment_names=environment_names,
+                    secrets=secrets,
                 )
             except OSError as exc:
-                typer.echo(f"Could not write report: {exc}", err=True)
+                typer.echo(
+                    f"Could not write report: {_mask_secrets(str(exc), secrets)}",
+                    err=True,
+                )
         if json_mode:
             try:
                 _write_json(
@@ -329,6 +434,8 @@ def run(
                         steps,
                         found_outside_section,
                         run_completed=False,
+                        environment_names=environment_names,
+                        secrets=secrets,
                     ),
                     output,
                 )
@@ -362,6 +469,9 @@ def run(
                     timeout_seconds=timeout,
                     total_timeout=total_timeout,
                     cache=cache,
+                    environment=environment,
+                    keep_going=keep_going,
+                    env_file_path=env_file,
                 )
         else:
             run_result = run_commands(
@@ -376,17 +486,22 @@ def run(
                 timeout_seconds=timeout,
                 total_timeout=total_timeout,
                 cache=cache,
+                environment=environment,
+                keep_going=keep_going,
+                env_file_path=env_file,
             )
         steps = run_result.steps
     except DockerUnavailableError as exc:
-        error_message = str(exc)
+        error_message = _mask_secrets(str(exc), secrets)
         docker_unavailable = True
     except (ImagePullError, RepositoryError, DockerExecutionError) as exc:
-        error_message = str(exc)
+        error_message = _mask_secrets(str(exc), secrets)
     except OSError as exc:
-        error_message = f"Could not write report: {exc}"
+        error_message = f"Could not write report: {_mask_secrets(str(exc), secrets)}"
     except Exception as exc:
-        error_message = f"Setup Doctor hit an internal error: {exc}"
+        error_message = (
+            f"Setup Doctor hit an internal error: {_mask_secrets(str(exc), secrets)}"
+        )
         if report is not None:
             try:
                 write_report(
@@ -395,9 +510,14 @@ def run(
                     found_outside_section,
                     run_completed=False,
                     image=image,
+                    environment_names=environment_names,
+                    secrets=secrets,
                 )
             except OSError as report_error:
-                error_message += f" Could not write report: {report_error}"
+                error_message += (
+                    " Could not write report: "
+                    f"{_mask_secrets(str(report_error), secrets)}"
+                )
 
     if json_mode:
         progress_text = progress.getvalue()
@@ -412,6 +532,8 @@ def run(
             steps,
             found_outside_section,
             run_completed=run_result.completed,
+            environment_names=environment_names,
+            secrets=secrets,
         )
         exit_code = _exit_code(
             steps,

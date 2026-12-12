@@ -58,13 +58,13 @@ from setup_doctor.diagnose import diagnose
         ),
         (
             "RuntimeError: SECRET_KEY environment variable is not set",
-            "Required environment variable is missing",
-            "Configure the required variable",
+            "Required environment variable SECRET_KEY is missing",
+            "--env SECRET_KEY=<value>",
         ),
         (
             "Missing required environment variable: API_TOKEN",
-            "Required environment variable is missing",
-            "Configure the required variable",
+            "Required environment variable API_TOKEN is missing",
+            "--env API_TOKEN=<value>",
         ),
         (
             "psycopg.OperationalError: could not connect to server: Connection refused",
@@ -105,4 +105,32 @@ def test_does_not_infer_timeout_from_output_text() -> None:
 
 def test_returns_none_for_unknown_error() -> None:
     assert diagnose("setup", 9, "Unexpected failure while parsing a config file.") is None
+
+
+@pytest.mark.parametrize(
+    ("output", "variable"),
+    [
+        (
+            "django.core.exceptions.ImproperlyConfigured: "
+            "Set the SECRET_KEY environment variable.",
+            "SECRET_KEY",
+        ),
+        ("KeyError: 'DATABASE_URL'", "DATABASE_URL"),
+        ("RuntimeError: FLASK_SECRET is not set", "FLASK_SECRET"),
+        (
+            "Error: API_TOKEN environment variable must be set",
+            "API_TOKEN",
+        ),
+        ("Error: environment variable NODE_API_KEY is required", "NODE_API_KEY"),
+    ],
+)
+def test_names_missing_environment_variable(output: str, variable: str) -> None:
+    result = diagnose("python manage.py runserver", 1, output)
+
+    assert result is not None
+    assert result.title == f"Required environment variable {variable} is missing"
+    assert (
+        f"Pass it with --env {variable}=<value> for testing, and add it "
+        "to the README (and an .env.example)."
+    ) == result.fix
 

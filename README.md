@@ -6,7 +6,7 @@ setup-doctor finds setup commands in a README and checks them in a disposable Do
 
 Installation instructions can go stale without anyone noticing. setup-doctor
 extracts shell commands from common setup sections, runs them in order in one
-container, and reports the first failure with a rule-based diagnosis. It does
+container, and reports failures with rule-based diagnoses. It does
 not use AI or send commands to a remote analysis service.
 
 Docker must be installed and running. Commands run inside the container, not on
@@ -101,6 +101,31 @@ overrides those labels, except `rm -rf /`, which is always skipped.
 Repository copying respects `.gitignore` and always excludes sensitive files,
 caches, media, SQLite databases, and files larger than 5 MB.
 
+Pass configuration explicitly with repeatable `--env KEY=VALUE` options or an
+`--env-file`:
+
+```sh
+setup-doctor run README.md --repo . \
+  --env SECRET_KEY=testing-only --env-file .env.example
+```
+
+Environment files are read only when named; setup-doctor never reads `.env`
+automatically, forwards host environment variables, or copies `.env` files into
+the container. An explicit `--env` value overrides the same key from
+`--env-file`. Only variable names are shown in the command list and reports;
+values are masked in console output, reports, and JSON. Use disposable testing
+values rather than production credentials.
+
+Use `--keep-going` to attempt later commands after a failure when they are
+independent. Commands in the same working directory are treated as dependent,
+as are Python-environment commands following a Python setup failure. A
+successful `cd` to another folder allows independent setup there to run; these
+steps are labeled `ran despite earlier failure`. Without this option, execution
+stops after the first failure.
+
+After a failure, setup-doctor prints a rule-based **What to fix in your
+README** list. Suggestions are informational only and are never run.
+
 Use `--cache` to persist pip and npm download caches in named Docker volumes.
 These caches are not stored in host folders. Remove the caches and any
 leftover setup-doctor containers with:
@@ -121,6 +146,9 @@ Useful options:
 - `--timeout SECONDS`: set the per-command timeout (default: 300 seconds).
 - `--total-timeout SECONDS`: set an optional overall setup-command timeout.
 - `--cache`: persist package downloads in named Docker volumes.
+- `--env KEY=VALUE`: explicitly pass an environment variable (repeatable).
+- `--env-file PATH`: explicitly read variables from a file of `KEY=VALUE` lines.
+- `--keep-going`: run later steps that are independent of a failure.
 - `setup-doctor clean`: remove setup-doctor containers and named cache volumes.
 
 ## Exit codes

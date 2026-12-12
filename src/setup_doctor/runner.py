@@ -91,6 +91,7 @@ class StepResult:
     output_tail: str = ""
     source_command: Optional[str] = None
     display_label: Optional[str] = None
+    ran_despite_failure: bool = False
 
 
 @dataclass
@@ -234,8 +235,13 @@ def _work_directory_after_cd(
 
 def _clean_shell_output(output: str, command: str) -> str:
     """Remove shell prompt prefixes and command lines echoed by an interactive shell."""
+    activated_environment = (
+        r"(?:(?:\([^()\r\n]*(?:\([^()\r\n]*\)[^()\r\n]*)?\)\s*)*)"
+    )
     prompt = re.compile(
-        r"^\s*(?:(?:[\w.-]+(?:@[\w.-]+)?(?::[^\s]*)?)[#$>]|[$>])\s*"
+        r"^\s*"
+        + activated_environment
+        + r"(?:(?:[\w.-]+(?:@[\w.-]+)?(?::[^\s]*)?)[#$>]|[$>])\s*"
     )
     command_lines = {
         line.strip()
@@ -256,6 +262,69 @@ def _clean_shell_output(output: str, command: str) -> str:
         cleaned_lines.append(cleaned)
         previous_line = normalized
     return "\n".join(cleaned_lines)
+
+
+def _mask_secrets(text: str, secrets: list[str]) -> str:
+    for secret in sorted((value for value in secrets if value), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
+def _directory_after_cd(current_directory: str, command: str) -> Optional[str]:
+    target = _cd_directory(command)
+    if target is None:
+        return None
+    if target == "/work":
+        return "."
+    if target.startswith("/work/"):
+        target = target[len("/work/") :]
+        current_directory = "."
+    elif target.startswith("/"):
+        return posixpath.normpath(target)
+    elif target == "~":
+        return current_directory
+    return posixpath.normpath(posixpath.join(current_directory, target))
+
+
+def _uses_python_environment(command: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:python(?:3(?:\.\d+)?)?(?:\s+-m\s+pip)?|pip(?:3)?|"
+            r"uv|poetry|pipenv)\b",
+            command,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _python_environment_after(
+    command: str,
+    current_directory: str,
+    current_environment: str,
+) -> str:
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return current_environment
+    if parts == ["deactivate"]:
+        return "default"
+    for index, part in enumerate(parts[:-1]):
+        if part not in {"source", "."}:
+            continue
+        activation = parts[index + 1]
+        suffix = "/bin/activate"
+        if not activation.endswith(suffix):
+            continue
+        virtual_environment = activation[: -len(suffix)] or "."
+        if virtual_environment.startswith("/work/"):
+            virtual_environment = virtual_environment[len("/work/") :]
+            current_directory = "."
+        elif virtual_environment.startswith("/"):
+            return posixpath.normpath(virtual_environment)
+        return posixpath.normpath(
+            posixpath.join(current_directory, virtual_environment)
+        )
+    return current_environment
 
 
 def _contains_root_removal(command: str) -> bool:
@@ -471,7 +540,10 @@ def clean_docker_resources() -> tuple[int, int]:
     return removed_containers, removed_volumes
 
 
-def _repository_archive(repo: str) -> tuple[bytes, int, int, int]:
+def _repository_archive(
+    repo: str,
+    excluded_files: Optional[set[Path]] = None,
+) -> tuple[bytes, int, int, int]:
     if repo.startswith(("https://", "http://")):
         try:
             with tempfile.TemporaryDirectory() as temporary_directory:
@@ -502,7 +574,7 @@ def _repository_archive(repo: str) -> tuple[bytes, int, int, int]:
     if not repo_path.is_dir():
         raise RepositoryError(f"Repository path is not a directory: {repo_path}")
     try:
-        return _archive_directory(repo_path.resolve())
+        return _archive_directory(repo_path.resolve(), excluded_files=excluded_files)
     except (OSError, tarfile.TarError) as exc:
         raise RepositoryError(f"Could not read repository {repo_path}: {exc}") from exc
 
@@ -518,11 +590,15 @@ def _count_files(directory: Path) -> int:
     return count
 
 
-def _archive_directory(directory: Path) -> tuple[bytes, int, int, int]:
+def _archive_directory(
+    directory: Path,
+    excluded_files: Optional[set[Path]] = None,
+) -> tuple[bytes, int, int, int]:
     archive_buffer = io.BytesIO()
     skipped_files = 0
     copied_files = 0
     copied_bytes = 0
+    excluded_files = excluded_files or set()
     ignore_file = directory / ".gitignore"
     ignored_paths = (
         PathSpec.from_lines("gitignore", ignore_file.read_text(encoding="utf-8").splitlines())
@@ -562,7 +638,8 @@ def _archive_directory(directory: Path) -> tuple[bytes, int, int, int]:
                 if item.is_symlink():
                     skipped_files += 1
                 elif (
-                    _ALWAYS_IGNORED_FILES.match_file(relative_path)
+                    item.resolve() in excluded_files
+                    or _ALWAYS_IGNORED_FILES.match_file(relative_path)
                     or ignored_paths.match_file(relative_path)
                     or item.stat().st_size > _MAX_REPOSITORY_FILE_BYTES
                 ):
@@ -874,17 +951,25 @@ def _report_failure(
     timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS,
     timeout_kind: str = "command",
     last_output_age: Optional[float] = None,
+    secrets: Optional[list[str]] = None,
+    ran_despite_failure: bool = False,
 ) -> Optional[Diagnosis]:
+    secrets = secrets or []
+    display_command = _mask_secrets(command, secrets)
+    label = " (ran despite earlier failure)" if ran_despite_failure else ""
     if timed_out:
         typer.echo(
-            f"[TIMEOUT] {command} ({elapsed:.2f}s) - "
+            f"[TIMEOUT] {display_command}{label} ({elapsed:.2f}s) - "
             f"timed out after {timeout_seconds:g} seconds."
         )
     else:
-        typer.echo(f"[FAIL] {command} ({elapsed:.2f}s)")
+        typer.echo(f"[FAIL] {display_command}{label} ({elapsed:.2f}s)")
 
     typer.echo(f"Exit code: {exit_code if exit_code is not None else 'unknown'}")
-    cleaned_output = _clean_shell_output(_output_text(output), command)
+    cleaned_output = _mask_secrets(
+        _clean_shell_output(_output_text(output), command),
+        secrets,
+    )
     lines = cleaned_output.splitlines()
     output_tail = "\n".join(lines[-20:])
     if diagnosis_override is not None:
@@ -955,13 +1040,58 @@ def _code_block(text: str) -> list[str]:
     return [f"{fence}text", text, fence]
 
 
+def _readme_improvements(steps: list[StepResult]) -> list[str]:
+    improvements: list[str] = []
+    for step in steps:
+        if step.status not in {"FAIL", "timeout"} or step.diagnosis is None:
+            continue
+        title = step.diagnosis.title
+        variable_match = re.fullmatch(
+            r"Required environment variable ([A-Z_][A-Z0-9_]*) is missing",
+            title,
+        )
+        if variable_match is not None:
+            suggestion = (
+                f"Mention that {variable_match.group(1)} is required and provide "
+                "a .env.example."
+            )
+        elif title == "A Python dependency is missing":
+            suggestion = (
+                "List the missing Python dependency and the command that installs it."
+            )
+        elif title == "Python build tools are missing":
+            suggestion = "Document the required compiler and Python development headers."
+        elif title == "Database connection failed":
+            suggestion = "Document how to start and configure the required database."
+        elif title.startswith("Timed out"):
+            suggestion = "Set expectations for setup duration and note any required inputs."
+        elif title == "No compatible package version was found":
+            suggestion = "Check that the README names a package version supported by this Python version."
+        else:
+            suggestion = (
+                "Clarify the prerequisites and expected result for the failing command."
+            )
+        if suggestion not in improvements:
+            improvements.append(suggestion)
+    if not improvements and any(
+        step.status in {"FAIL", "timeout"} for step in steps
+    ):
+        improvements.append(
+            "Clarify the prerequisites and expected result for the failing command."
+        )
+    return improvements
+
+
 def write_report(
     report_path: Path,
     steps: list[StepResult],
     found_outside_section: bool = False,
     run_completed: bool = False,
     image: str = "unknown",
+    environment_names: Optional[list[str]] = None,
+    secrets: Optional[list[str]] = None,
 ) -> None:
+    secrets = secrets or []
     report_lines = [
         "# setup-doctor run report",
         "",
@@ -970,6 +1100,14 @@ def write_report(
         f"- setup-doctor version: {version('setup-doctor')}",
         "",
     ]
+    if environment_names:
+        report_lines.extend(
+            [
+                "- Environment variables: "
+                + ", ".join(f"`{name}`" for name in environment_names),
+                "",
+            ]
+        )
     if found_outside_section:
         report_lines.extend(
             [
@@ -978,13 +1116,16 @@ def write_report(
             ]
         )
     for index, step in enumerate(steps, start=1):
+        despite_failure = (
+            " (ran despite earlier failure)" if step.ran_despite_failure else ""
+        )
         report_lines.extend(
             [
-                f"## Step {index}: {step.status}",
+                f"## Step {index}: {step.status}{despite_failure}",
                 "",
                 "**Command:**",
                 "",
-                *_code_block(step.command),
+                *_code_block(_mask_secrets(step.command, secrets)),
                 "",
                 f"- Duration: {step.elapsed:.2f}s",
                 "",
@@ -1008,7 +1149,10 @@ def write_report(
             )
         elif step.status in {"FAIL", "timeout"}:
             report_lines.extend(["No known fix yet.", ""])
-        output_tail = "\n".join(step.output_tail.splitlines()[-15:])
+        output_tail = _mask_secrets(
+            "\n".join(step.output_tail.splitlines()[-15:]),
+            secrets,
+        )
         report_lines.extend(
             [
                 "**Last 15 lines of output:**",
@@ -1060,6 +1204,11 @@ def write_report(
     else:
         report_lines.append("Verdict: A newcomer could follow this README")
 
+    improvements = _readme_improvements(steps)
+    if improvements:
+        report_lines.extend(["", "## What to fix in your README", ""])
+        report_lines.extend(f"- {item}" for item in improvements)
+
     report_path.write_text("\n".join(report_lines), encoding="utf-8")
 
 
@@ -1075,6 +1224,9 @@ def run_commands(
     timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS,
     total_timeout: Optional[float] = None,
     cache: bool = False,
+    environment: Optional[dict[str, str]] = None,
+    keep_going: bool = False,
+    env_file_path: Optional[Path] = None,
 ) -> RunResult:
     """Run commands sequentially in one resource-limited container."""
     planned_steps = plan_steps(
@@ -1084,6 +1236,9 @@ def run_commands(
         allow_unsafe=allow_unsafe,
     )
     steps = step_results if step_results is not None else planned_steps
+    environment = environment or {}
+    secrets = list(environment.values())
+    environment_names = list(environment)
     if step_results is not None:
         if len(step_results) != len(planned_steps):
             raise ValueError("step_results must match the commands list.")
@@ -1099,7 +1254,9 @@ def run_commands(
 
     for step in steps:
         if step.status.startswith("SKIPPED"):
-            typer.echo(f"[{step.status}] {step.command}")
+            typer.echo(
+                f"[{step.status}] {_mask_secrets(step.command, secrets)}"
+            )
 
     if not any(step.status == "Not run" for step in steps):
         if report_path is not None:
@@ -1109,6 +1266,8 @@ def run_commands(
                 found_outside_section,
                 run_completed=True,
                 image=image,
+                environment_names=environment_names,
+                secrets=secrets,
             )
         return RunResult(steps=steps, completed=True)
 
@@ -1124,7 +1283,14 @@ def run_commands(
                 skipped_file_count,
                 copied_file_count,
                 copied_byte_count,
-            ) = _repository_archive(repo)
+            ) = _repository_archive(
+                repo,
+                excluded_files=(
+                    {env_file_path.resolve()}
+                    if env_file_path is not None
+                    else None
+                ),
+            )
         client = _create_client()
         try:
             client.images.pull(image)
@@ -1136,6 +1302,7 @@ def run_commands(
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
             "npm_config_progress": "false",
         }
+        container_environment.update(environment)
         container_options: dict[str, object] = {
             "command": ["sleep", "infinity"],
             "mem_limit": "1g",
@@ -1201,9 +1368,57 @@ def run_commands(
                 f"Could not start the persistent container shell: {exc}"
             ) from exc
         command_run_started_at = time.monotonic()
+        current_directory = "."
+        current_python_environment = "default"
+        failed_contexts: list[tuple[str, str, bool, int]] = []
         for index, step in enumerate(steps):
             if step.status != "Not run":
                 continue
+            if keep_going and failed_contexts:
+                next_directory = _directory_after_cd(
+                    current_directory,
+                    step.command,
+                )
+                step_python_environment = _python_environment_after(
+                    step.command,
+                    current_directory,
+                    current_python_environment,
+                )
+                blocker = next(
+                    (
+                        failed_index
+                        for (
+                            failed_directory,
+                            failed_environment,
+                            failed_python,
+                            failed_index,
+                        ) in failed_contexts
+                        if next_directory is None
+                        and (
+                            current_directory == failed_directory
+                            or (
+                                failed_python
+                                and _uses_python_environment(step.command)
+                                and step_python_environment == failed_environment
+                            )
+                        )
+                    ),
+                    None,
+                )
+                if blocker is not None:
+                    step.status = f"Not run (blocked by step {blocker})"
+                    typer.echo(
+                        f"[NOT RUN] {_mask_secrets(step.command, secrets)} "
+                        f"(blocked by step {blocker})"
+                    )
+                    continue
+                step.ran_despite_failure = True
+            else:
+                step_python_environment = _python_environment_after(
+                    step.command,
+                    current_directory,
+                    current_python_environment,
+                )
             started_at = time.monotonic()
             effective_timeout = timeout_seconds
             timeout_kind = "command"
@@ -1225,7 +1440,7 @@ def run_commands(
                     effective_timeout = remaining_total
                     timeout_kind = "total"
 
-            progress = _LiveProgress(step.command)
+            progress = _LiveProgress(_mask_secrets(step.command, secrets))
             try:
                 if result is None:
                     result = shell.run(
@@ -1242,12 +1457,32 @@ def run_commands(
                 progress.clear()
 
             elapsed = time.monotonic() - started_at
+            result.output = _mask_secrets(result.output, secrets)
+            result.diagnostic_output = _mask_secrets(
+                result.diagnostic_output,
+                secrets,
+            )
             step.elapsed = elapsed
             if result.exit_code == 0:
                 step.status = "PASS"
                 step.exit_code = result.exit_code
                 step.output_tail = result.output
-                typer.echo(f"[PASS] {step.command} ({elapsed:.2f}s)")
+                step_directory = _directory_after_cd(
+                    current_directory,
+                    step.command,
+                )
+                if step_directory is not None:
+                    current_directory = step_directory
+                current_python_environment = step_python_environment
+                label = (
+                    " (ran despite earlier failure)"
+                    if step.ran_despite_failure
+                    else ""
+                )
+                typer.echo(
+                    f"[PASS] {_mask_secrets(step.command, secrets)}{label} "
+                    f"({elapsed:.2f}s)"
+                )
                 continue
 
             step.status = "timeout" if result.timed_out else "FAIL"
@@ -1273,15 +1508,37 @@ def run_commands(
                 timeout_seconds=effective_timeout,
                 timeout_kind=result.timeout_kind,
                 last_output_age=result.last_output_age,
+                secrets=secrets,
+                ran_despite_failure=step.ran_despite_failure,
             )
+            failed_contexts.append(
+                (
+                    current_directory,
+                    step_python_environment,
+                    _uses_python_environment(step.command),
+                    index + 1,
+                )
+            )
+            current_python_environment = step_python_environment
             for blocked_step in steps[index + 1 :]:
-                if blocked_step.status == "Not run":
+                if not keep_going and blocked_step.status == "Not run":
                     blocked_step.status = f"Not run (blocked by step {index + 1})"
                     typer.echo(
-                        f"[NOT RUN] {blocked_step.command} "
+                        f"[NOT RUN] {_mask_secrets(blocked_step.command, secrets)} "
                         f"(blocked by step {index + 1})"
                     )
-            break
+            if not keep_going or result.timed_out:
+                if keep_going and result.timed_out:
+                    for blocked_step in steps[index + 1 :]:
+                        if blocked_step.status == "Not run":
+                            blocked_step.status = (
+                                f"Not run (blocked by step {index + 1})"
+                            )
+                            typer.echo(
+                                f"[NOT RUN] {_mask_secrets(blocked_step.command, secrets)} "
+                                f"(blocked by step {index + 1})"
+                            )
+                break
         run_completed = True
     finally:
         if shell is not None:
@@ -1309,5 +1566,7 @@ def run_commands(
                 found_outside_section,
                 run_completed=run_completed,
                 image=image,
+                environment_names=environment_names,
+                secrets=secrets,
             )
     return RunResult(steps=steps, completed=run_completed)

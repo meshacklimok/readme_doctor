@@ -273,7 +273,14 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
 
     assert result.exit_code == 0
     assert payload["image"] == "python:3.12-slim"
-    assert set(payload) == {"image", "steps", "summary", "verdict"}
+    assert set(payload) == {
+        "image",
+        "environment_variables",
+        "steps",
+        "summary",
+        "verdict",
+        "what_to_fix_in_readme",
+    }
     assert len(payload["steps"]) == 1
     step = payload["steps"][0]
     assert set(step) == {
@@ -282,10 +289,12 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
         "duration",
         "exit_code",
         "output_tail",
+        "ran_despite_failure",
         "diagnosis",
     }
     assert step["command"] == "echo hello"
     assert step["status"] == "PASS"
+    assert step["ran_despite_failure"] is False
     assert isinstance(step["duration"], float)
     assert step["exit_code"] == 0
     assert step["output_tail"] == "hello"
@@ -297,6 +306,112 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
         "not_run": 0,
     }
     assert payload["verdict"] == "A newcomer could follow this README"
+
+
+def test_env_file_and_explicit_env_are_passed_and_secrets_are_redacted(
+    tmp_path, monkeypatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env_file = repo / "private.conf"
+    env_file.write_text(
+        "SECRET_KEY='env-file-secret'\n# ignored\nAPI_TOKEN=file-token\n",
+        encoding="utf-8",
+    )
+    (repo / ".env").write_text("AUTOMATIC_SECRET=must-not-copy\n", encoding="utf-8")
+    container = FakeContainer([_result(0, b"env-file-secret override-secret\n")])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    monkeypatch.setenv("HOST_ONLY", "host-secret")
+    report_path = tmp_path / "report.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo $SECRET_KEY"),
+            "--repo",
+            str(repo),
+            "--env-file",
+            str(env_file),
+            "--env",
+            "API_TOKEN=override-secret",
+            "--env",
+            "EXTRA_FLAG=on",
+            "--yes",
+            "--format",
+            "json",
+            "--report",
+            str(report_path),
+        ],
+    )
+    payload = json.loads(result.stdout)
+    report = report_path.read_text(encoding="utf-8")
+
+    assert result.exit_code == 0
+    assert "SECRET_KEY, API_TOKEN, EXTRA_FLAG" in result.output
+    assert payload["environment_variables"] == [
+        "SECRET_KEY",
+        "API_TOKEN",
+        "EXTRA_FLAG",
+    ]
+    assert payload["steps"][0]["output_tail"] == "*** ***"
+    assert "env-file-secret" not in result.output
+    assert "override-secret" not in result.output
+    assert "env-file-secret" not in report
+    assert "override-secret" not in report
+    assert "HOST_ONLY" not in client.create_options["environment"]
+    assert client.create_options["environment"]["SECRET_KEY"] == "env-file-secret"
+    assert client.create_options["environment"]["API_TOKEN"] == "override-secret"
+    assert client.create_options["environment"]["EXTRA_FLAG"] == "on"
+    assert "AUTOMATIC_SECRET" not in client.create_options["environment"]
+    assert "private.conf" not in container.archived_files
+    assert ".env" not in container.archived_files
+
+
+@pytest.mark.parametrize("assignment", ["MISSING_VALUE", "BAD-NAME=value"])
+def test_env_option_requires_key_value_format_without_contacting_docker(
+    tmp_path, monkeypatch, assignment: str
+) -> None:
+    def unexpected_docker_call():
+        raise AssertionError("Invalid environment input must not contact Docker.")
+
+    monkeypatch.setattr(runner, "_create_client", unexpected_docker_call)
+
+    result = CliRunner().invoke(
+        app,
+        ["run", _readme(tmp_path), "--env", assignment, "--yes"],
+    )
+
+    assert result.exit_code == 2
+    assert "KEY=VALUE" in result.output or "KEY=value" in result.output
+
+
+def test_env_file_rejects_malformed_line_without_contacting_docker(
+    tmp_path, monkeypatch
+) -> None:
+    env_file = tmp_path / "custom.env"
+    env_file.write_text("not-an-assignment\n", encoding="utf-8")
+
+    def unexpected_docker_call():
+        raise AssertionError("Invalid environment input must not contact Docker.")
+
+    monkeypatch.setattr(runner, "_create_client", unexpected_docker_call)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path),
+            "--env-file",
+            str(env_file),
+            "--yes",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "Invalid environment file line 1" in result.output
+    assert "KEY=VALUE" in result.output
 
 
 def test_json_output_can_be_written_to_file(tmp_path, monkeypatch) -> None:
@@ -481,6 +596,138 @@ def test_run_stops_at_first_failing_command_and_limits_output(tmp_path, monkeypa
     assert container.removed
 
 
+def test_keep_going_runs_independent_directories_and_labels_them(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [
+            _result(1, b"python setup failed"),
+            _result(0),
+            _result(0),
+            _result(2, b"frontend test failed"),
+            _result(0),
+            _result(0),
+        ]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "keep-going.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(
+                tmp_path,
+                "pip install broken\n"
+                "cd frontend\n"
+                "npm install\n"
+                "npm test\n"
+                "echo blocked\n"
+                "cd ../backend\n"
+                "npm install",
+            ),
+            "--yes",
+            "--keep-going",
+            "--format",
+            "json",
+            "--report",
+            str(report_path),
+        ],
+    )
+    payload = json.loads(result.stdout)
+    report = report_path.read_text(encoding="utf-8")
+
+    assert result.exit_code == 1
+    assert [step["status"] for step in payload["steps"]] == [
+        "FAIL",
+        "PASS (ran despite earlier failure)",
+        "PASS (ran despite earlier failure)",
+        "FAIL (ran despite earlier failure)",
+        "Not run (blocked by step 4)",
+        "PASS (ran despite earlier failure)",
+        "PASS (ran despite earlier failure)",
+    ]
+    assert all(
+        payload["steps"][index]["ran_despite_failure"]
+        for index in (1, 2, 3, 5, 6)
+    )
+    assert "[PASS] npm install (ran despite earlier failure)" in result.output
+    assert "[NOT RUN] echo blocked (blocked by step 4)" in result.output
+    assert "## Step 7: PASS (ran despite earlier failure)" in report
+    assert len(container.commands) == 6
+
+
+def test_keep_going_blocks_python_steps_that_share_a_failed_venv(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [
+            _result(1, b"pip failed"),
+            _result(0),
+            _result(0),
+        ]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(
+                tmp_path,
+                "pip install broken\n"
+                "cd frontend\n"
+                "python -m pip install another\n"
+                "npm install",
+            ),
+            "--yes",
+            "--keep-going",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "[NOT RUN] python -m pip install another (blocked by step 1)" in result.stdout
+    assert "[PASS] npm install (ran despite earlier failure)" in result.stdout
+    assert len(container.commands) == 3
+
+
+def test_keep_going_runs_python_steps_in_a_distinct_activated_venv(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [
+            _result(1, b"pip failed"),
+            _result(0),
+            _result(0),
+            _result(0),
+        ]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(
+                tmp_path,
+                "pip install broken\n"
+                "cd frontend\n"
+                "source .venv/bin/activate\n"
+                "python -m pip install independent",
+            ),
+            "--yes",
+            "--keep-going",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "[PASS] python -m pip install independent (ran despite earlier failure)" in result.stdout
+    assert len(container.commands) == 4
+
+
 def test_run_reports_timeout_and_stops(tmp_path, monkeypatch) -> None:
     container = FakeContainer([_result(124, block=True)])
     client = FakeClient(container)
@@ -626,6 +873,52 @@ def test_run_prints_no_known_fix_and_output_tail(tmp_path, monkeypatch) -> None:
     assert "No known fix yet" in result.stdout
     assert "unexpected config parser error" in result.stdout
     assert container.removed
+
+
+def test_missing_environment_failure_suggests_readme_updates(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer([_result(1, b"SECRET_KEY must be set")])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "missing-env.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "python manage.py check"),
+            "--env",
+            "SECRET_KEY=example",
+            "--yes",
+            "--report",
+            str(report_path),
+        ],
+    )
+    report = report_path.read_text(encoding="utf-8")
+
+    assert result.exit_code == 1
+    assert "Problem: Required environment variable SECRET_KEY is missing" in result.stdout
+    assert "What to fix in your README:" in result.output
+    assert "- Mention that SECRET_KEY is required and provide a .env.example." in report
+    assert cli._result_payload(
+        "python:3.12-slim",
+        [
+            runner.StepResult(
+                command="python manage.py check",
+                status="FAIL",
+                diagnosis=runner.diagnose(
+                    "python manage.py check",
+                    1,
+                    "SECRET_KEY must be set",
+                ),
+            )
+        ],
+        found_outside_section=False,
+        run_completed=True,
+    )["what_to_fix_in_readme"] == [
+        "Mention that SECRET_KEY is required and provide a .env.example."
+    ]
 
 
 def test_run_declining_confirmation_does_not_contact_docker(tmp_path, monkeypatch) -> None:
@@ -862,6 +1155,18 @@ def test_shell_prompts_and_echoed_commands_are_removed_from_outputs(
     assert "bash-5.2#" not in report_text
     assert "echo hello\nhello" not in report_text
     assert "hello" in report_text
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    ["((.venv) ) bash-5.2# ", "(venv) bash-5.2# "],
+)
+def test_shell_output_cleanup_strips_activated_environment_prompts(
+    prompt: str,
+) -> None:
+    output = f"{prompt}echo hello\n{prompt}hello\n"
+
+    assert runner._clean_shell_output(output, "echo hello") == "hello"
 
 
 def test_failure_output_printed_in_cli_has_no_shell_prompt_or_echo(

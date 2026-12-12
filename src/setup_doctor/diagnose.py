@@ -119,20 +119,6 @@ _RULES = [
         "Start the database service and verify the application's database connection settings.",
     ),
     _Rule(
-        re.compile(
-            r"SECRET_KEY|"
-            r"(?:missing|required|not set|not defined|must be set).{0,60}"
-            r"(?:environment variable|SECRET_KEY|[A-Z][A-Z0-9_]{2,})|"
-            r"(?:environment variable|SECRET_KEY|[A-Z][A-Z0-9_]{2,}).{0,60}"
-            r"(?:missing|required|not set|not defined|must be set)|"
-            r"KeyError:\s*['\"](?:SECRET_KEY|[A-Z][A-Z0-9_]{2,})['\"]",
-            re.IGNORECASE,
-        ),
-        "Required environment variable is missing",
-        "The application expects a configuration value that was not provided.",
-        "Configure the required variable in the application's environment or settings.",
-    ),
-    _Rule(
         re.compile(r"\bPermission denied\b", re.IGNORECASE),
         "Permission denied",
         "The command cannot read or write one of the files or directories it needs.",
@@ -146,9 +132,62 @@ _RULES = [
     ),
 ]
 
+_ENVIRONMENT_VARIABLE_PATTERNS = (
+    re.compile(r"\bKeyError:\s*['\"]([A-Z_][A-Z0-9_]*)['\"]"),
+    re.compile(r"\bSet\s+the\s+([A-Z_][A-Z0-9_]*)\s+environment variable\b", re.IGNORECASE),
+    re.compile(
+        r"\b([A-Z_][A-Z0-9_]*)\s+environment variable\s+"
+        r"(?:is\s+)?(?:missing|required|not set|must be set)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\benvironment variable\s*[:=]?\s*([A-Z_][A-Z0-9_]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b([A-Z_][A-Z0-9_]*)\b"
+        r"(?:\s+(?:setting|value|configuration))?\s+"
+        r"(?:must be set|is not set|is required|is missing|must not be empty)\b",
+        re.IGNORECASE,
+    ),
+)
+_MISSING_ENVIRONMENT_CONTEXT = re.compile(
+    r"(?:environment variable|KeyError|must be set|is not set|is required|is missing|"
+    r"must not be empty|not configured|ImproperlyConfigured)",
+    re.IGNORECASE,
+)
+
 
 def diagnose(command: str, exit_code: int, output: str) -> Optional[Diagnosis]:
     """Return the first matching common failure diagnosis, if any."""
+    if exit_code != 0 and _MISSING_ENVIRONMENT_CONTEXT.search(output):
+        variable = next(
+            (
+                match.group(1)
+                for pattern in _ENVIRONMENT_VARIABLE_PATTERNS
+                if (match := pattern.search(output)) is not None
+            ),
+            None,
+        )
+        if variable is None and re.search(r"\bSECRET_KEY\b", output, re.IGNORECASE):
+            variable = "SECRET_KEY"
+        if variable is not None:
+            return Diagnosis(
+                title=f"Required environment variable {variable} is missing",
+                explanation=(
+                    f"The application requires {variable}, but it was not provided."
+                ),
+                fix=(
+                    f"Pass it with --env {variable}=<value> for testing, and add it "
+                    "to the README (and an .env.example)."
+                ),
+            )
+        return Diagnosis(
+            "Required environment variable is missing",
+            "The application expects a configuration value that was not provided.",
+            "Configure the required variable in the application's environment or settings.",
+        )
+
     for rule in _RULES:
         if rule.exit_codes:
             if exit_code not in rule.exit_codes:
