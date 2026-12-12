@@ -1,0 +1,16 @@
+name: Check README setup
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  setup-doctor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # For local CLI runs, --probe-env discovers missing variable names and
+      # --no-prereqs skips the optional Node.js install for mixed projects.
+      - uses: meshacklimok/readme_doctor@v1
+        with:
+          readme: README.md

@@ -2,23 +2,82 @@
 
 import io
 import os
+import posixpath
+import re
+import shlex
+import socket
+import sys
 import tarfile
 import tempfile
-import threading
 import time
+import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
+from importlib.metadata import version
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 import docker
 import requests
 import typer
 from dulwich import errors as dulwich_errors
 from dulwich import porcelain
+from pathspec import PathSpec
+
+from setup_doctor.diagnose import (
+    Diagnosis,
+    diagnose,
+    missing_environment_variable,
+)
 
 
 _COMMAND_TIMEOUT_SECONDS = 300
+_OUTPUT_IDLE_TIMEOUT_SECONDS = 60
+_READ_POLL_SECONDS = 1.0
+_CACHE_VOLUMES = {
+    "setup-doctor-pip-cache": "/root/.cache/pip",
+    "setup-doctor-npm-cache": "/root/.npm",
+}
+_SETUP_DOCTOR_LABEL = "setup-doctor"
+_ENV_PROBE_PLACEHOLDER = "setup-doctor-placeholder"
+_MAX_ENV_PROBES = 15
+_NODE_PREREQUISITE_COMMAND = (
+    "apt-get update && apt-get install -y --no-install-recommends nodejs npm"
+)
+_LONG_RUNNING_PATTERNS = (
+    re.compile(r"\brunserver\b", re.IGNORECASE),
+    re.compile(r"\bflask\s+run\b", re.IGNORECASE),
+    re.compile(r"\b(?:uvicorn|gunicorn)(?:\s|$)", re.IGNORECASE),
+    re.compile(r"\bnpm\s+start\b|\bnpm\s+run\s+dev\b", re.IGNORECASE),
+    re.compile(r"\b(?:npm|yarn|pnpm)\s+run\s+(?:watch|serve)\b", re.IGNORECASE),
+    re.compile(r"(?:^|[;&|]\s*)serve(?:\s|$)", re.IGNORECASE),
+    re.compile(r"\b(?:webpack|vite|next)\b[^\n]*--watch\b", re.IGNORECASE),
+    re.compile(r"\b(?:cargo\s+watch|watchmedo\s+auto-restart)\b", re.IGNORECASE),
+    re.compile(r"\bpython(?:3(?:\.\d+)?)?\s+-m\s+http\.server\b", re.IGNORECASE),
+    re.compile(r"--watch(?:=|\s|$)", re.IGNORECASE),
+)
+_SKIPPED_DIRECTORIES = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    "media",
+}
+_MAX_REPOSITORY_FILE_BYTES = 5 * 1024 * 1024
+_ALWAYS_IGNORED_FILES = PathSpec.from_lines(
+    "gitignore",
+    [
+        ".env",
+        ".env.*",
+        "*.pem",
+        "*.key",
+        "*.sqlite3",
+        "db.sqlite3",
+    ],
+)
 
 
 @dataclass
@@ -26,6 +85,373 @@ class _CommandResult:
     exit_code: Optional[int]
     output: str
     timed_out: bool = False
+    diagnostic_output: str = ""
+    last_output_age: Optional[float] = None
+    timeout_kind: str = "command"
+
+
+@dataclass
+class StepResult:
+    command: str
+    status: str = "Not run"
+    elapsed: float = 0.0
+    exit_code: Optional[int] = None
+    diagnosis: Optional[Diagnosis] = None
+    output_tail: str = ""
+    source_command: Optional[str] = None
+    display_label: Optional[str] = None
+    ran_despite_failure: bool = False
+    is_prerequisite: bool = False
+    passed_with_placeholders: bool = False
+    probed_variables: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RunResult:
+    steps: list[StepResult]
+    completed: bool
+    probed_variables: list[str] = field(default_factory=list)
+    node_version_warning: Optional[str] = None
+
+
+def is_long_running_command(command: str) -> bool:
+    """Return whether a command is a known server or watch-mode command."""
+    return any(pattern.search(command) for pattern in _LONG_RUNNING_PATTERNS)
+
+
+def _directory_aliases(directory: str) -> set[str]:
+    normalized = directory.strip().rstrip("/")
+    if normalized.startswith("./"):
+        normalized = normalized[2:]
+    aliases = {normalized} if normalized else set()
+    basename = Path(normalized).name
+    if basename:
+        aliases.add(basename)
+    return aliases
+
+
+def _repo_name(repo: str) -> str:
+    if not repo.startswith(("http://", "https://")) and not repo.startswith("git@"):
+        return Path(repo).expanduser().resolve().name
+    parsed = urlsplit(repo)
+    repo_path = parsed.path or repo.rsplit(":", maxsplit=1)[-1]
+    name = Path(repo_path.rstrip("/")).name
+    return name[:-4] if name.endswith(".git") else name
+
+
+def _local_repo_path(repo: str) -> Optional[Path]:
+    if repo.startswith(("http://", "https://")) or repo.startswith("git@"):
+        return None
+    return Path(repo).expanduser().resolve()
+
+
+def _clone_directory(command: str) -> Optional[str]:
+    if re.search(r"&&|\|\||[;|]", command):
+        return None
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    if len(parts) < 3 or parts[:2] != ["git", "clone"]:
+        return None
+
+    index = 2
+    options_with_values = {
+        "-b",
+        "-c",
+        "-o",
+        "--branch",
+        "--config",
+        "--depth",
+        "--filter",
+        "--origin",
+        "--upload-pack",
+    }
+    while index < len(parts) and parts[index].startswith("-"):
+        if parts[index] in options_with_values:
+            index += 2
+        else:
+            index += 1
+    if index >= len(parts):
+        return None
+    if index + 1 < len(parts):
+        return parts[index + 1]
+
+    parsed = urlsplit(parts[index])
+    clone_path = parsed.path or parts[index].rsplit(":", maxsplit=1)[-1]
+    directory = Path(clone_path.rstrip("/")).name
+    return directory[:-4] if directory.endswith(".git") else directory
+
+
+def _cd_directory(command: str) -> Optional[str]:
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    if len(parts) == 2 and parts[0] == "cd":
+        return parts[1]
+    return None
+
+
+def _normalized_cd_target(target: str) -> str:
+    return posixpath.normpath(target.replace("\\", "/"))
+
+
+def _repo_subpath_exists(repo_root: Optional[Path], subpath: str) -> bool:
+    if repo_root is None or not subpath or subpath.startswith("/"):
+        return False
+    root = repo_root.resolve()
+    if subpath == ".":
+        return root.is_dir()
+    relative_path = Path(subpath)
+    if any(part in _SKIPPED_DIRECTORIES for part in relative_path.parts):
+        return False
+    candidate_path = root / relative_path
+    if any(
+        (root / Path(*relative_path.parts[:index])).is_symlink()
+        for index in range(1, len(relative_path.parts) + 1)
+    ):
+        return False
+    candidate = candidate_path.resolve()
+    if not candidate.is_relative_to(root) or not candidate.is_dir():
+        return False
+
+    ignored_paths = PathSpec.from_lines(
+        "gitignore",
+        (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if (root / ".gitignore").is_file()
+        else [],
+    )
+    ignored_target = relative_path.as_posix().rstrip("/") + "/"
+    return not (
+        _ALWAYS_IGNORED_FILES.match_file(ignored_target)
+        or ignored_paths.match_file(ignored_target)
+    )
+
+
+def _work_directory_after_cd(
+    current_directory: str,
+    target: str,
+) -> Optional[str]:
+    if target == "/work":
+        return "."
+    if target.startswith("/work/"):
+        target = target[len("/work/") :]
+        current_directory = "."
+    elif target.startswith("/"):
+        return None
+
+    resolved = posixpath.normpath(posixpath.join(current_directory, target))
+    if resolved == ".." or resolved.startswith("../"):
+        return None
+    return resolved
+
+
+def _clean_shell_output(output: str, command: str) -> str:
+    """Remove shell prompt prefixes and command lines echoed by an interactive shell."""
+    activated_environment = (
+        r"(?:(?:\([^()\r\n]*(?:\([^()\r\n]*\)[^()\r\n]*)?\)\s*)*)"
+    )
+    prompt = re.compile(
+        r"^\s*"
+        + activated_environment
+        + r"(?:(?:[\w.-]+(?:@[\w.-]+)?(?::[^\s]*)?)[#$>]|[$>])\s*"
+    )
+    bash_prompt_tail = re.compile(
+        r"(?:\s*(?:\([^()\r\n]*(?:\([^()\r\n]*\)[^()\r\n]*)?\)\s*)*)"
+        r"bash-5\.2#\s*$"
+    )
+    command_lines = {
+        line.strip()
+        for line in command.replace("\\\r\n", " ").replace("\\\n", " ").splitlines()
+        if line.strip()
+    }
+    command_lines.add(command.strip())
+    cleaned_lines = []
+    previous_line: Optional[str] = None
+    for physical_line in output.replace("\r\n", "\n").split("\n"):
+        line = physical_line.split("\r")[-1]
+        cleaned = bash_prompt_tail.sub("", prompt.sub("", line, count=1)).rstrip()
+        normalized = cleaned.strip()
+        if not normalized or normalized in command_lines:
+            continue
+        if normalized == previous_line:
+            continue
+        cleaned_lines.append(cleaned)
+        previous_line = normalized
+    return "\n".join(cleaned_lines)
+
+
+def _mask_secrets(text: str, secrets: list[str]) -> str:
+    for secret in sorted((value for value in secrets if value), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
+def _sanitize_output(text: str, secrets: list[str]) -> str:
+    return _mask_secrets(text, secrets).replace(
+        _ENV_PROBE_PLACEHOLDER,
+        "[placeholder]",
+    )
+
+
+def _directory_after_cd(current_directory: str, command: str) -> Optional[str]:
+    target = _cd_directory(command)
+    if target is None:
+        return None
+    if target == "/work":
+        return "."
+    if target.startswith("/work/"):
+        target = target[len("/work/") :]
+        current_directory = "."
+    elif target.startswith("/"):
+        return posixpath.normpath(target)
+    elif target == "~":
+        return current_directory
+    return posixpath.normpath(posixpath.join(current_directory, target))
+
+
+def _uses_python_environment(command: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:python(?:3(?:\.\d+)?)?(?:\s+-m\s+pip)?|pip(?:3)?|"
+            r"uv|poetry|pipenv)\b",
+            command,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _python_environment_after(
+    command: str,
+    current_directory: str,
+    current_environment: str,
+) -> str:
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return current_environment
+    if parts == ["deactivate"]:
+        return "default"
+    for index, part in enumerate(parts[:-1]):
+        if part not in {"source", "."}:
+            continue
+        activation = parts[index + 1]
+        suffix = "/bin/activate"
+        if not activation.endswith(suffix):
+            continue
+        virtual_environment = activation[: -len(suffix)] or "."
+        if virtual_environment.startswith("/work/"):
+            virtual_environment = virtual_environment[len("/work/") :]
+            current_directory = "."
+        elif virtual_environment.startswith("/"):
+            return posixpath.normpath(virtual_environment)
+        return posixpath.normpath(
+            posixpath.join(current_directory, virtual_environment)
+        )
+    return current_environment
+
+
+def _contains_root_removal(command: str) -> bool:
+    try:
+        parts = shlex.split(command.replace("\\\n", " "))
+    except ValueError:
+        return bool(
+            re.search(
+                r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:--\s+)?/(?:\s|$|[;&|])",
+                command,
+            )
+        )
+    for index, part in enumerate(parts[:-1]):
+        if part != "rm":
+            continue
+        option_index = index + 1
+        while option_index < len(parts) and parts[option_index] == "--":
+            option_index += 1
+        if option_index >= len(parts):
+            continue
+        option = parts[option_index]
+        if not option.startswith("-") or "r" not in option or "f" not in option:
+            continue
+        path_index = option_index + 1
+        if path_index < len(parts) and parts[path_index] == "--":
+            path_index += 1
+        if path_index < len(parts) and parts[path_index] == "/":
+            return True
+    return False
+
+
+def _is_unsafe_command(command: str) -> bool:
+    if _contains_root_removal(command):
+        return True
+    patterns = (
+        r"(?:^|[\n;&|]\s*)git\s+(?:commit|push)\b",
+        r"(?:^|[\n;&|]\s*)rm\s+-[^\s]*[rf][^\s]*\b",
+        r"(?:^|[\n;&|]\s*)sudo\b",
+        r"(?:^|[\n;&|]\s*)docker\s+run\b",
+        r"\bcurl\b[^;\n]*\|\s*(?:sh|bash)\b",
+    )
+    return any(re.search(pattern, command, re.IGNORECASE) for pattern in patterns)
+
+
+def plan_steps(
+    commands: list[str],
+    repo: Optional[str] = None,
+    run_servers: bool = False,
+    allow_unsafe: bool = False,
+) -> list[StepResult]:
+    """Mark known skipped commands before creating a Docker container."""
+    steps = [StepResult(command=command) for command in commands]
+    repo_aliases = _directory_aliases(_repo_name(repo)) if repo is not None else set()
+    repo_root = _local_repo_path(repo) if repo is not None else None
+    pending_clone_aliases: set[str] = set()
+    current_directory = "."
+
+    for step in steps:
+        status: Optional[str] = None
+        next_clone_aliases: set[str] = set()
+        if repo is not None:
+            cd_directory = _cd_directory(step.command)
+            if cd_directory is not None:
+                target = _normalized_cd_target(cd_directory)
+                target_parts = target.strip("/").split("/")
+                aliases = repo_aliases | pending_clone_aliases
+                if target in aliases:
+                    status = "SKIPPED (already in the repo)"
+                    current_directory = "."
+                elif target_parts and target_parts[0] in aliases and len(target_parts) > 1:
+                    subpath = posixpath.normpath("/".join(target_parts[1:]))
+                    if _repo_subpath_exists(repo_root, subpath):
+                        step.source_command = step.command
+                        step.command = f"cd {shlex.quote(subpath)}"
+                        step.display_label = "rewritten"
+                        current_directory = subpath
+                if status is None and step.display_label is None:
+                    next_directory = _work_directory_after_cd(
+                        current_directory,
+                        cd_directory,
+                    )
+                    if next_directory is None:
+                        status = "SKIPPED (outside the repo)"
+                    elif _repo_subpath_exists(repo_root, next_directory):
+                        current_directory = next_directory
+
+            clone_directory = _clone_directory(step.command)
+            if clone_directory is not None:
+                status = "SKIPPED (repo already provided)"
+                next_clone_aliases = repo_aliases | _directory_aliases(clone_directory)
+        pending_clone_aliases = next_clone_aliases
+
+        if status is None and _is_unsafe_command(step.command):
+            if _contains_root_removal(step.command) or not allow_unsafe:
+                status = "SKIPPED (unsafe or not a setup step)"
+
+        if status is None and not run_servers and is_long_running_command(step.command):
+            status = "SKIPPED (long running)"
+
+        if status is not None:
+            step.status = status
+    return steps
 
 
 class DockerUnavailableError(RuntimeError):
@@ -64,7 +490,85 @@ def _create_client() -> docker.DockerClient:
         ) from exc
 
 
-def _repository_archive(repo: str) -> bytes:
+def _cache_mounts(client: docker.DockerClient) -> dict[str, dict[str, str]]:
+    mounts: dict[str, dict[str, str]] = {}
+    try:
+        existing_volumes = {
+            volume.name: volume for volume in client.volumes.list()
+        }
+        for name, destination in _CACHE_VOLUMES.items():
+            volume = existing_volumes.get(name)
+            if volume is None:
+                volume = client.volumes.create(
+                    name=name,
+                    labels={_SETUP_DOCTOR_LABEL: "true"},
+                )
+            mounts[volume.name] = {"bind": destination, "mode": "rw"}
+    except docker.errors.DockerException as exc:
+        raise DockerExecutionError(f"Could not prepare Docker cache volumes: {exc}") from exc
+    return mounts
+
+
+def clean_docker_resources() -> tuple[int, int]:
+    """Remove setup-doctor containers and its two named package-cache volumes."""
+    client = _create_client()
+    removed_containers = 0
+    removed_volumes = 0
+    errors: list[str] = []
+    try:
+        try:
+            containers = client.containers.list(
+                all=True,
+                filters={"label": f"{_SETUP_DOCTOR_LABEL}=true"},
+            )
+        except docker.errors.DockerException as exc:
+            raise DockerExecutionError(
+                f"Could not list setup-doctor containers: {exc}"
+            ) from exc
+
+        for container in containers:
+            try:
+                container.remove(force=True)
+                removed_containers += 1
+            except docker.errors.NotFound:
+                continue
+            except docker.errors.DockerException as exc:
+                errors.append(f"container {container.id}: {exc}")
+
+        try:
+            volumes = client.volumes.list()
+        except docker.errors.DockerException as exc:
+            raise DockerExecutionError(
+                f"Could not list Docker volumes: {exc}"
+            ) from exc
+
+        for volume in volumes:
+            if volume.name not in _CACHE_VOLUMES:
+                continue
+            try:
+                volume.remove(force=True)
+                removed_volumes += 1
+            except docker.errors.NotFound:
+                continue
+            except docker.errors.DockerException as exc:
+                errors.append(f"volume {volume.name}: {exc}")
+    finally:
+        try:
+            client.close()
+        except docker.errors.DockerException as exc:
+            errors.append(f"Docker client: {exc}")
+
+    if errors:
+        raise DockerExecutionError(
+            "Some setup-doctor resources could not be removed: " + "; ".join(errors)
+        )
+    return removed_containers, removed_volumes
+
+
+def _repository_archive(
+    repo: str,
+    excluded_files: Optional[set[Path]] = None,
+) -> tuple[bytes, int, int, int]:
     if repo.startswith(("https://", "http://")):
         try:
             with tempfile.TemporaryDirectory() as temporary_directory:
@@ -87,28 +591,64 @@ def _repository_archive(repo: str) -> bytes:
 
     if "://" in repo or repo.startswith("git@"):
         raise RepositoryError(
-        "Only HTTP(S) Git URLs are supported. Use an HTTP(S) URL or a local repository path."
+            "Only HTTP(S) Git URLs are supported. "
+            "Use an HTTP(S) URL or a local repository path."
         )
 
     repo_path = Path(repo).expanduser()
     if not repo_path.is_dir():
         raise RepositoryError(f"Repository path is not a directory: {repo_path}")
     try:
-        return _archive_directory(repo_path.resolve())
+        return _archive_directory(repo_path.resolve(), excluded_files=excluded_files)
     except (OSError, tarfile.TarError) as exc:
         raise RepositoryError(f"Could not read repository {repo_path}: {exc}") from exc
 
 
-def _archive_directory(directory: Path) -> bytes:
+def _count_files(directory: Path) -> int:
+    count = 0
+    for root, directories, filenames in os.walk(directory, followlinks=False):
+        root_path = Path(root)
+        directories[:] = [
+            name for name in directories if not (root_path / name).is_symlink()
+        ]
+        count += sum(not (root_path / name).is_symlink() for name in filenames)
+    return count
+
+
+def _archive_directory(
+    directory: Path,
+    excluded_files: Optional[set[Path]] = None,
+) -> tuple[bytes, int, int, int]:
     archive_buffer = io.BytesIO()
+    skipped_files = 0
+    copied_files = 0
+    copied_bytes = 0
+    excluded_files = excluded_files or set()
+    ignore_file = directory / ".gitignore"
+    ignored_paths = (
+        PathSpec.from_lines("gitignore", ignore_file.read_text(encoding="utf-8").splitlines())
+        if ignore_file.is_file()
+        else PathSpec.from_lines("gitignore", [])
+    )
     with tarfile.open(fileobj=archive_buffer, mode="w") as archive:
         for root, directories, filenames in os.walk(directory, followlinks=False):
             root_path = Path(root)
-            directories[:] = [
-                name
-                for name in directories
-                if name != ".git" and not (root_path / name).is_symlink()
-            ]
+            retained_directories = []
+            for name in directories:
+                item = root_path / name
+                if item.is_symlink():
+                    skipped_files += _count_files(item)
+                    continue
+                relative_path = item.relative_to(directory).as_posix()
+                if (
+                    name in _SKIPPED_DIRECTORIES
+                    or _ALWAYS_IGNORED_FILES.match_file(relative_path + "/")
+                    or ignored_paths.match_file(relative_path + "/")
+                ):
+                    skipped_files += _count_files(item)
+                else:
+                    retained_directories.append(name)
+            directories[:] = retained_directories
 
             for name in directories:
                 item = root_path / name
@@ -119,14 +659,26 @@ def _archive_directory(directory: Path) -> bytes:
                 )
             for name in filenames:
                 item = root_path / name
-                if name != ".git" and not item.is_symlink():
+                relative_path = item.relative_to(directory).as_posix()
+                if item.is_symlink():
+                    skipped_files += 1
+                elif (
+                    item.resolve() in excluded_files
+                    or _ALWAYS_IGNORED_FILES.match_file(relative_path)
+                    or ignored_paths.match_file(relative_path)
+                    or item.stat().st_size > _MAX_REPOSITORY_FILE_BYTES
+                ):
+                    skipped_files += 1
+                else:
                     archive.add(
                         item,
-                        arcname=item.relative_to(directory).as_posix(),
+                        arcname=relative_path,
                         recursive=False,
                     )
+                    copied_files += 1
+                    copied_bytes += item.stat().st_size
 
-    return archive_buffer.getvalue()
+    return archive_buffer.getvalue(), skipped_files, copied_files, copied_bytes
 
 
 def _output_text(output: object) -> str:
@@ -137,65 +689,280 @@ def _output_text(output: object) -> str:
     return ""
 
 
-def _exec_command(
-    container: docker.models.containers.Container, command: str
-) -> _CommandResult:
-    api = container.client.api
-    exec_id = api.exec_create(
-        container.id,
-        cmd=["/bin/sh", "-lc", command],
-        stdout=True,
-        stderr=True,
-        workdir="/work",
-    )["Id"]
-    output_lines: deque[str] = deque(maxlen=20)
-    output_lock = threading.Lock()
-    stream_finished = threading.Event()
-    stream_errors: list[Exception] = []
+class _OutputBuffer:
+    def __init__(self) -> None:
+        self.lines: deque[str] = deque(maxlen=20)
+        self.pending_line = ""
+        self.last_progress_line = ""
+        self.last_line: Optional[str] = None
+        self.diagnostic_output = ""
+        self.last_output_at: Optional[float] = None
 
-    def collect_output() -> None:
-        pending_line = ""
+    def add(self, text: str) -> None:
+        self.diagnostic_output = (self.diagnostic_output + text)[-4096:]
+        for character in text:
+            if character == "\r":
+                if self.pending_line:
+                    self.last_progress_line = self.pending_line
+                    self.pending_line = ""
+            elif character == "\n":
+                line = self.pending_line or self.last_progress_line
+                self._append_line(line)
+                self.pending_line = ""
+                self.last_progress_line = ""
+            else:
+                self.pending_line += character
+                self.last_progress_line = ""
+
+    def record_output(self) -> None:
+        self.last_output_at = time.monotonic()
+
+    def _append_line(self, line: str) -> None:
+        line = line.rstrip()
+        if line and line != self.last_line:
+            self.lines.append(line)
+            self.last_line = line
+
+    def finish(self) -> tuple[str, str]:
+        self._append_line(self.pending_line or self.last_progress_line)
+        self.pending_line = ""
+        self.last_progress_line = ""
+        return "\n".join(self.lines), self.diagnostic_output
+
+
+class _PersistentShell:
+    """Keep shell state alive between command steps in one container."""
+
+    def __init__(self, container: docker.models.containers.Container) -> None:
+        self.container = container
+        self.socket = None
+        self._socket_wrapper: Optional[object] = None
+        self.buffer = ""
+        self._last_diagnostic_output = ""
+        token = uuid.uuid4().hex
+        self.ready_marker = f"__SETUP_DOCTOR_READY_{token}__"
+        self.status_marker = f"__SETUP_DOCTOR_STEP_{token}__"
+
+        api = container.client.api
+        exec_id = api.exec_create(
+            container.id,
+            cmd=[
+                "/bin/bash",
+                "--noprofile",
+                "--norc",
+                "-c",
+                "stty -echo; "
+                f"printf '\\n{self.ready_marker}:ready\\n'; "
+                "exec /bin/bash --noprofile --norc -s",
+            ],
+            stdin=True,
+            stdout=True,
+            stderr=True,
+            tty=True,
+            workdir="/work",
+        )["Id"]
+        socket_wrapper = api.exec_start(exec_id, tty=True, socket=True)
+        self._socket_wrapper = socket_wrapper
+        self.socket = getattr(socket_wrapper, "_sock", socket_wrapper)
         try:
-            stream = api.exec_start(exec_id, stream=True, tty=False)
+            self.socket.settimeout(None)
+            _, ready_status = self._read_until(
+                self.ready_marker,
+                timeout=10,
+                output_buffer=_OutputBuffer(),
+            )
+        except (OSError, socket.timeout) as exc:
+            self.close()
+            raise DockerExecutionError(
+                f"Could not start the persistent container shell: {exc}"
+            ) from exc
+        if ready_status != "ready":
+            self.close()
+            raise DockerExecutionError("Could not start the persistent container shell.")
+
+    def _read_until(
+        self,
+        marker: str,
+        timeout: float,
+        output_buffer: _OutputBuffer,
+        progress_callback: Optional[Callable[[float], None]] = None,
+    ) -> tuple[str, Optional[str]]:
+        started_at = time.monotonic()
+        deadline = started_at + timeout
+        last_progress_at = started_at
+        while True:
+            marker_index = self.buffer.find(marker)
+            if marker_index >= 0:
+                status_start = marker_index + len(marker)
+                newline_index = self.buffer.find("\n", status_start)
+                if newline_index >= 0:
+                    output_buffer.add(self.buffer[:marker_index])
+                    status = self.buffer[status_start:newline_index].strip().lstrip(":")
+                    self.buffer = self.buffer[newline_index + 1 :]
+                    output, diagnostic = output_buffer.finish()
+                    self._last_diagnostic_output = diagnostic
+                    return output, status
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                output_buffer.add(self.buffer)
+                self.buffer = ""
+                raise socket.timeout()
+            self.socket.settimeout(min(remaining, _READ_POLL_SECONDS))
             try:
-                for chunk in stream:
-                    lines = (pending_line + _output_text(chunk)).split("\n")
-                    pending_line = lines.pop()
-                    with output_lock:
-                        output_lines.extend(line.rstrip("\r") for line in lines)
-            finally:
-                stream.close()
-            if pending_line:
-                with output_lock:
-                    output_lines.append(pending_line.rstrip("\r"))
-        except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
-            stream_errors.append(exc)
-        finally:
-            stream_finished.set()
+                chunk = self.socket.recv(4096)
+            except socket.timeout:
+                now = time.monotonic()
+                if now >= deadline:
+                    output_buffer.add(self.buffer)
+                    self.buffer = ""
+                    raise
+                if progress_callback is not None and now - last_progress_at >= 1:
+                    progress_callback(now - started_at)
+                    last_progress_at = now
+                time.sleep(min(0.05, deadline - now))
+                continue
 
-    stream_thread = threading.Thread(target=collect_output, daemon=True)
-    stream_thread.start()
-    if not stream_finished.wait(_COMMAND_TIMEOUT_SECONDS):
+            if not chunk:
+                output_buffer.add(self.buffer)
+                self.buffer = ""
+                output, diagnostic = output_buffer.finish()
+                self._last_diagnostic_output = diagnostic
+                return output, None
+
+            now = time.monotonic()
+            if progress_callback is not None and now - last_progress_at >= 1:
+                progress_callback(now - started_at)
+                last_progress_at = now
+            output_buffer.record_output()
+            self.buffer += chunk.decode("utf-8", errors="replace")
+            marker_index = self.buffer.find(marker)
+            if marker_index < 0:
+                safe_end = max(0, len(self.buffer) - len(marker) - 16)
+                if safe_end:
+                    output_buffer.add(self.buffer[:safe_end])
+                    self.buffer = self.buffer[safe_end:]
+
+    def run(
+        self,
+        command: str,
+        timeout_seconds: Optional[float] = None,
+        timeout_kind: str = "command",
+        progress_callback: Optional[Callable[[float], None]] = None,
+    ) -> _CommandResult:
+        output_buffer = _OutputBuffer()
+        timeout_seconds = (
+            _COMMAND_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        )
         try:
-            container.kill()
-        except docker.errors.DockerException as exc:
-            raise DockerExecutionError(f"Could not stop timed-out command: {exc}") from exc
-        stream_finished.wait(5)
-        with output_lock:
-            output = "\n".join(output_lines)
-        return _CommandResult(exit_code=124, output=output, timed_out=True)
+            self.socket.settimeout(None)
+            self.socket.sendall(
+                (
+                    f"{command}\n"
+                    "__setup_doctor_status=$?\n"
+                    f"printf '\\n{self.status_marker}:%s\\n' "
+                    '"$__setup_doctor_status"\n'
+                ).encode()
+            )
+            output, status = self._read_until(
+                self.status_marker,
+                timeout=timeout_seconds,
+                output_buffer=output_buffer,
+                progress_callback=progress_callback,
+            )
+        except socket.timeout:
+            try:
+                self.container.kill()
+            except docker.errors.DockerException as exc:
+                raise DockerExecutionError(
+                    f"Could not stop timed-out command: {exc}"
+                ) from exc
+            output, diagnostic = output_buffer.finish()
+            return _CommandResult(
+                exit_code=124,
+                output=_clean_shell_output(output, command),
+                timed_out=True,
+                diagnostic_output=diagnostic,
+                last_output_age=(
+                    None
+                    if output_buffer.last_output_at is None
+                    else max(0, time.monotonic() - output_buffer.last_output_at)
+                ),
+                timeout_kind=timeout_kind,
+            )
+        except OSError as exc:
+            raise DockerExecutionError(
+                f"Could not communicate with the persistent container shell: {exc}"
+            ) from exc
 
-    if stream_errors:
-        raise DockerExecutionError(f"Could not read command output: {stream_errors[0]}")
+        diagnostic = getattr(self, "_last_diagnostic_output", "")
+        try:
+            exit_code = int(status) if status is not None else 1
+        except ValueError:
+            exit_code = 1
+        return _CommandResult(
+            exit_code=exit_code,
+            output=_clean_shell_output(output, command),
+            diagnostic_output=diagnostic,
+        )
 
-    try:
-        status = api.exec_inspect(exec_id)
-    except docker.errors.DockerException as exc:
-        raise DockerExecutionError(f"Could not read command exit status: {exc}") from exc
+    def close(self) -> None:
+        if self._socket_wrapper is not None:
+            response = getattr(self._socket_wrapper, "_response", None)
+            close = getattr(self._socket_wrapper, "close", None)
+            try:
+                if response is not None:
+                    response.close()
+            finally:
+                if close is not None:
+                    close()
 
-    with output_lock:
-        output = "\n".join(output_lines)
-    return _CommandResult(exit_code=status.get("ExitCode"), output=output)
+
+class _LiveProgress:
+    def __init__(self, command: str, enabled: Optional[bool] = None) -> None:
+        self.command = command
+        self.enabled = sys.stderr.isatty() if enabled is None else enabled
+        self.last_message = ""
+
+    def update(self, elapsed: float) -> None:
+        if not self.enabled:
+            return
+        self.last_message = f"Running {self.command} ({elapsed:.0f}s)"
+        typer.echo(f"\r{self.last_message}", err=True, nl=False)
+
+    def clear(self) -> None:
+        if self.enabled and self.last_message:
+            typer.echo(f"\r{' ' * len(self.last_message)}\r", err=True, nl=False)
+            self.last_message = ""
+
+
+def _timeout_diagnosis(
+    last_output_age: Optional[float],
+    timeout_kind: str,
+) -> Diagnosis:
+    if (
+        last_output_age is not None
+        and last_output_age < _OUTPUT_IDLE_TIMEOUT_SECONDS
+    ):
+        timeout_option = "--total-timeout" if timeout_kind == "total" else "--timeout"
+        return Diagnosis(
+            title="Timed out while still working (probably a slow download or install)",
+            explanation=(
+                "The command was still producing output shortly before its time limit."
+            ),
+            fix=(
+                f"Rerun with a larger {timeout_option} value, for example "
+                f"{timeout_option} 600."
+            ),
+        )
+    return Diagnosis(
+        title="Timed out with no output (the command may be waiting for input or stuck)",
+        explanation=(
+            "The command produced no output recently, so it may be waiting for input "
+            "or stuck."
+        ),
+        fix="Check whether the command needs input or is stuck, then retry.",
+    )
 
 
 def _report_failure(
@@ -204,81 +971,890 @@ def _report_failure(
     output: object,
     elapsed: float,
     timed_out: bool = False,
-) -> None:
-    if timed_out:
+    diagnostic_output: Optional[str] = None,
+    diagnosis_override: Optional[Diagnosis] = None,
+    timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS,
+    timeout_kind: str = "command",
+    last_output_age: Optional[float] = None,
+    secrets: Optional[list[str]] = None,
+    ran_despite_failure: bool = False,
+    environment_failure: bool = False,
+    is_prerequisite: bool = False,
+) -> Optional[Diagnosis]:
+    secrets = secrets or []
+    display_command = _mask_secrets(command, secrets)
+    labels = []
+    if ran_despite_failure:
+        labels.append("ran despite earlier failure")
+    label = f" ({'; '.join(labels)})" if labels else ""
+    prefix = " [setup-doctor prerequisite]" if is_prerequisite else ""
+    if environment_failure:
+        typer.echo(f"[ENVIRONMENT]{prefix} {display_command}{label} ({elapsed:.2f}s)")
+    elif timed_out:
         typer.echo(
-            f"[FAIL] {command} ({elapsed:.2f}s) - "
-            f"timed out after {_COMMAND_TIMEOUT_SECONDS} seconds."
+            f"[TIMEOUT]{prefix} {display_command}{label} ({elapsed:.2f}s) - "
+            f"timed out after {timeout_seconds:g} seconds."
         )
     else:
-        typer.echo(f"[FAIL] {command} ({elapsed:.2f}s)")
+        typer.echo(f"[FAIL]{prefix} {display_command}{label} ({elapsed:.2f}s)")
 
     typer.echo(f"Exit code: {exit_code if exit_code is not None else 'unknown'}")
-    lines = _output_text(output).splitlines()
+    cleaned_output = _sanitize_output(
+        _clean_shell_output(_output_text(output), command),
+        secrets,
+    )
+    lines = cleaned_output.splitlines()
+    output_tail = "\n".join(lines[-20:])
+    if diagnosis_override is not None:
+        diagnosis = diagnosis_override
+    elif timed_out:
+        diagnosis = _timeout_diagnosis(last_output_age, timeout_kind)
+    elif exit_code is not None:
+        diagnosis = diagnose(
+            command,
+            exit_code,
+            diagnostic_output if diagnostic_output is not None else _output_text(output),
+        )
+    else:
+        diagnosis = None
+    if diagnosis is None:
+        typer.echo("No known fix yet")
+    else:
+        typer.echo(f"Problem: {diagnosis.title}")
+        typer.echo(f"Why: {diagnosis.explanation}")
+        typer.echo(f"Try: {diagnosis.fix}")
     typer.echo("Last 20 lines of output:")
-    typer.echo("\n".join(lines[-20:]) if lines else "(no output)")
+    typer.echo(output_tail if output_tail else "(no output)")
+    return diagnosis
 
 
-def run_commands(commands: list[str], image: str, repo: Optional[str] = None) -> bool:
-    """Run commands sequentially in one resource-limited container."""
-    repo_archive = _repository_archive(repo) if repo is not None else None
-    client = _create_client()
-    container: Optional[docker.models.containers.Container] = None
+def _missing_repo_cd_diagnosis(
+    command: str,
+    repo: str,
+    output: str,
+) -> Optional[Diagnosis]:
+    target = _cd_directory(command)
+    repo_root = _local_repo_path(repo)
+    if (
+        target is None
+        or repo_root is None
+        or re.search(r"No such file or directory", output, re.IGNORECASE) is None
+    ):
+        return None
 
+    normalized_target = _normalized_cd_target(target)
+    repo_aliases = _directory_aliases(_repo_name(repo))
+    parts = normalized_target.strip("/").split("/")
+    if normalized_target in repo_aliases:
+        return None
+    if parts and parts[0] in repo_aliases and len(parts) > 1:
+        missing_path = posixpath.normpath("/".join(parts[1:]))
+    else:
+        missing_path = normalized_target
+    if _repo_subpath_exists(repo_root, missing_path):
+        return None
+
+    return Diagnosis(
+        title="README folder path does not exist",
+        explanation=(
+            f"This README says to cd into {target}, but there is no {target} "
+            "folder in the repo. The README may assume a different folder layout."
+        ),
+        fix="Check the repository layout and update the README's cd command.",
+    )
+
+
+def _code_block(text: str) -> list[str]:
+    longest_backtick_run = max(
+        (len(run) for run in re.findall(r"`+", text)),
+        default=0,
+    )
+    fence = "`" * max(3, longest_backtick_run + 1)
+    return [f"{fence}text", text, fence]
+
+
+def _readme_improvements(
+    steps: list[StepResult],
+    node_engine: Optional[str] = None,
+) -> list[str]:
+    improvements: list[str] = []
+    variables: list[str] = []
+    for step in steps:
+        variables.extend(
+            name for name in step.probed_variables if name not in variables
+        )
+        if step.status not in {"FAIL", "timeout", "environment"}:
+            continue
+        if step.diagnosis is None:
+            if step.is_prerequisite:
+                suggestion = (
+                    "Document the Node.js and npm prerequisite for the mixed project."
+                )
+                if suggestion not in improvements:
+                    improvements.append(suggestion)
+            continue
+        title = step.diagnosis.title
+        variable_match = re.fullmatch(r"Required environment variable (\S+) is missing", title)
+        if variable_match is not None:
+            if variable_match.group(1) not in variables:
+                variables.append(variable_match.group(1))
+            continue
+        if title.startswith("The container image does not include "):
+            runtime = title.removeprefix("The container image does not include ")
+            node_version = (
+                f" {node_engine}" if runtime == "Node.js" and node_engine else ""
+            )
+            suggestion = f"State that {runtime}{node_version} is required."
+        elif title == "README folder path does not exist":
+            suggestion = "The README refers to a folder that isn't in the repo."
+        elif title == "A Python dependency is missing":
+            suggestion = (
+                "List the missing Python dependency and the command that installs it."
+            )
+        elif title == "Python build tools are missing":
+            suggestion = (
+                "List the system package to install "
+                "(e.g. build-essential and python3-dev)."
+            )
+        elif title == "PostgreSQL development files are missing":
+            suggestion = "List the system package to install (e.g. libpq-dev)."
+        elif title == "Database connection failed":
+            suggestion = "Document how to start and configure the required database."
+        elif title.startswith("Timed out"):
+            suggestion = "Set expectations for setup duration and note any required inputs."
+        elif title == "No compatible package version was found":
+            suggestion = "Check that the README names a package version supported by this Python version."
+        elif step.is_prerequisite:
+            suggestion = "Document the Node.js and npm prerequisite for the mixed project."
+        else:
+            continue
+        if suggestion not in improvements:
+            improvements.append(suggestion)
+    if variables:
+        improvements.insert(
+            0,
+            "Document these variables and add an .env.example: "
+            + ", ".join(variables),
+        )
+    return improvements
+
+
+def _probe_env_example(variables: list[str]) -> str:
+    if not variables:
+        return ""
+    lines = [
+        "# Placeholders were used during probing; replace them with real values.",
+        *(f"{name}=" for name in variables),
+    ]
+    return "\n".join(lines)
+
+
+def _node_version_warning(
+    required: Optional[str],
+    installed: Optional[str],
+) -> Optional[str]:
+    if required is None or installed is None:
+        return None
+    required_match = re.search(r"\d+(?:\.\d+){0,2}", required)
+    installed_match = re.search(r"\d+(?:\.\d+){0,2}", installed)
+    if required_match is None or installed_match is None:
+        return None
+
+    def version_tuple(value: str) -> tuple[int, int, int]:
+        parts = [int(part) for part in value.split(".")]
+        parts.extend([0, 0])
+        return parts[0], parts[1], parts[2]
+
+    if version_tuple(installed_match.group()) >= version_tuple(required_match.group()):
+        return None
+    return (
+        f"package.json requests Node.js {required}, but the container has "
+        f"Node.js {installed}."
+    )
+
+
+def _verdict(
+    steps: list[StepResult],
+    found_outside_section: bool,
+    run_completed: bool,
+) -> str:
+    readme_step_number = 0
+    for step in steps:
+        if step.is_prerequisite:
+            continue
+        readme_step_number += 1
+        if step.status in {"FAIL", "timeout"}:
+            return f"README breaks at step {readme_step_number}"
+    if (
+        any(step.status == "environment" for step in steps)
+        or not run_completed
+        or found_outside_section
+        or not steps
+        or any(step.status.startswith("Not run") for step in steps)
+    ):
+        return "Setup incomplete: environment or prerequisite problem"
+    return "README steps passed"
+
+
+def _readme_failure_number(steps: list[StepResult], step_index: int) -> int:
+    return sum(not step.is_prerequisite for step in steps[:step_index]) + 1
+
+
+def _container_node_version(
+    container: docker.models.containers.Container,
+) -> Optional[str]:
     try:
+        result = container.exec_run(["node", "--version"], workdir="/work")
+    except docker.errors.DockerException as exc:
+        raise DockerExecutionError(
+            f"Could not inspect the installed Node.js version: {exc}"
+        ) from exc
+    if result.exit_code != 0:
+        return None
+    match = re.search(r"\bv?\d+(?:\.\d+){1,2}\b", _output_text(result.output))
+    return match.group().lstrip("v") if match is not None else None
+
+
+def write_report(
+    report_path: Path,
+    steps: list[StepResult],
+    found_outside_section: bool = False,
+    run_completed: bool = False,
+    image: str = "unknown",
+    environment_names: Optional[list[str]] = None,
+    secrets: Optional[list[str]] = None,
+    probed_variables: Optional[list[str]] = None,
+    node_version_warning: Optional[str] = None,
+    node_engine: Optional[str] = None,
+) -> None:
+    secrets = secrets or []
+    probed_variables = probed_variables or []
+    report_lines = [
+        "# setup-doctor run report",
+        "",
+        f"- Image: `{image}`",
+        f"- Date: {datetime.now().astimezone().date().isoformat()}",
+        f"- setup-doctor version: {version('setup-doctor')}",
+        "",
+    ]
+    if node_version_warning is not None:
+        report_lines.extend([f"- Runtime warning: {node_version_warning}", ""])
+    if environment_names:
+        report_lines.extend(
+            [
+                "- Environment variables: "
+                + ", ".join(f"`{name}`" for name in environment_names),
+                "",
+            ]
+        )
+    if found_outside_section:
+        report_lines.extend(
+            [
+                "Shell commands were found outside an install section.",
+                "",
+            ]
+        )
+    for index, step in enumerate(steps, start=1):
+        labels = []
+        if step.is_prerequisite:
+            labels.append("[setup-doctor prerequisite]")
+        if step.ran_despite_failure:
+            labels.append("ran despite earlier failure")
+        if step.passed_with_placeholders:
+            labels.append("passed with placeholders")
+        label = f" ({'; '.join(labels)})" if labels else ""
+        report_lines.extend(
+            [
+                f"## Step {index}: {step.status}{label}",
+                "",
+                "**Command:**",
+                "",
+                *_code_block(_mask_secrets(step.command, secrets)),
+                "",
+                f"- Duration: {step.elapsed:.2f}s",
+                "",
+            ]
+        )
+        if step.status in {"FAIL", "timeout", "environment"}:
+            report_lines.extend(
+                [
+                    f"- Exit code: {step.exit_code if step.exit_code is not None else 'unknown'}",
+                    "",
+                ]
+            )
+        if step.diagnosis is not None:
+            report_lines.extend(
+                [
+                    f"- Problem: {step.diagnosis.title}",
+                    f"- Why: {step.diagnosis.explanation}",
+                    f"- Try: {step.diagnosis.fix}",
+                    "",
+                ]
+            )
+        elif step.status in {"FAIL", "timeout", "environment"}:
+            report_lines.extend(["No known fix yet.", ""])
+        output_tail = _mask_secrets(
+            "\n".join(step.output_tail.splitlines()[-15:]),
+            secrets,
+        )
+        report_lines.extend(
+            [
+                "**Last 15 lines of output:**",
+                "",
+                *_code_block(output_tail or "(no output)"),
+                "",
+            ]
+        )
+
+    passed = sum(step.status == "PASS" for step in steps)
+    failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
+    environment = sum(step.status == "environment" for step in steps)
+    skipped = sum(step.status.startswith("SKIPPED") for step in steps)
+    report_lines.extend(
+        [
+            "## Summary",
+            "",
+            f"- Passed: {passed}",
+            f"- Failed: {failed}",
+            f"- Environment/prerequisite issues: {environment}",
+            f"- Skipped: {skipped}",
+            "",
+        ]
+    )
+    report_lines.append(
+        f"Verdict: {_verdict(steps, found_outside_section, run_completed)}"
+    )
+
+    improvements = _readme_improvements(steps, node_engine=node_engine)
+    if improvements:
+        report_lines.extend(["", "## What to fix in your README", ""])
+        report_lines.extend(f"- {item}" for item in improvements)
+
+    if probed_variables:
+        report_lines.extend(
+            [
+                "",
+                "## Environment variable probe",
+                "",
+                "Warning: Probe values are placeholders. Steps marked "
+                "`PASS (with placeholders)` are not verified with real values.",
+                "",
+                f"Variables this project needs: {', '.join(probed_variables)}",
+                "",
+                "**Generated `.env.example`:**",
+                "",
+                "```dotenv",
+                _probe_env_example(probed_variables),
+                "```",
+            ]
+        )
+
+    report_path.write_text("\n".join(report_lines), encoding="utf-8")
+
+
+def run_commands(
+    commands: list[str],
+    image: str,
+    repo: Optional[str] = None,
+    report_path: Optional[Path] = None,
+    run_servers: bool = False,
+    found_outside_section: bool = False,
+    step_results: Optional[list[StepResult]] = None,
+    allow_unsafe: bool = False,
+    timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS,
+    total_timeout: Optional[float] = None,
+    cache: bool = False,
+    environment: Optional[dict[str, str]] = None,
+    keep_going: bool = False,
+    env_file_path: Optional[Path] = None,
+    probe_env: bool = False,
+    node_engine: Optional[str] = None,
+) -> RunResult:
+    """Run commands sequentially in one resource-limited container."""
+    planned_steps = plan_steps(
+        commands,
+        repo=repo,
+        run_servers=run_servers,
+        allow_unsafe=allow_unsafe,
+    )
+    steps = step_results if step_results is not None else planned_steps
+    environment = environment or {}
+    secrets = list(environment.values())
+    environment_names = list(environment)
+    if step_results is not None:
+        readme_steps = [step for step in step_results if not step.is_prerequisite]
+        if len(readme_steps) != len(planned_steps):
+            raise ValueError("step_results must match the commands list.")
+        for step, planned_step in zip(readme_steps, planned_steps):
+            step.command = planned_step.command
+            step.source_command = planned_step.source_command
+            step.display_label = planned_step.display_label
+            if step.status == "Not run" and planned_step.status != "Not run":
+                step.status = planned_step.status
+    client: Optional[docker.DockerClient] = None
+    container: Optional[docker.models.containers.Container] = None
+    shell: Optional[_PersistentShell] = None
+
+    for step in steps:
+        if step.status.startswith("SKIPPED"):
+            typer.echo(
+                f"[{step.status}] {_mask_secrets(step.command, secrets)}"
+            )
+
+    if not any(step.status == "Not run" for step in steps):
+        if report_path is not None:
+            write_report(
+                report_path,
+                steps,
+                found_outside_section,
+                run_completed=True,
+                image=image,
+                environment_names=environment_names,
+                secrets=secrets,
+                node_engine=node_engine,
+            )
+        return RunResult(steps=steps, completed=True)
+
+    run_completed = False
+    try:
+        repo_archive: Optional[bytes] = None
+        skipped_file_count = 0
+        copied_file_count = 0
+        copied_byte_count = 0
+        if repo is not None:
+            (
+                repo_archive,
+                skipped_file_count,
+                copied_file_count,
+                copied_byte_count,
+            ) = _repository_archive(
+                repo,
+                excluded_files=(
+                    {env_file_path.resolve()}
+                    if env_file_path is not None
+                    else None
+                ),
+            )
+        client = _create_client()
         try:
             client.images.pull(image)
         except docker.errors.DockerException as exc:
             raise ImagePullError(f"Could not pull Docker image {image}: {exc}") from exc
 
+        container_environment = {
+            "PIP_PROGRESS_BAR": "off",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+            "npm_config_progress": "false",
+        }
+        container_environment.update(environment)
+        container_options: dict[str, object] = {
+            "command": ["sleep", "infinity"],
+            "mem_limit": "1g",
+            "nano_cpus": 1_000_000_000,
+            "privileged": False,
+            "labels": {_SETUP_DOCTOR_LABEL: "true"},
+            "environment": container_environment,
+        }
+        if cache:
+            try:
+                cache_mounts = _cache_mounts(client)
+            except DockerExecutionError:
+                raise
+            container_options["volumes"] = cache_mounts
+            container_environment["PIP_CACHE_DIR"] = _CACHE_VOLUMES[
+                "setup-doctor-pip-cache"
+            ]
+            container_environment["npm_config_cache"] = _CACHE_VOLUMES[
+                "setup-doctor-npm-cache"
+            ]
+
         try:
-            container = client.containers.create(
-                image,
-                command=[
-                    "python",
-                    "-c",
-                    "import os, time; os.makedirs('/work', exist_ok=True); time.sleep(10**9)",
-                ],
-                mem_limit="1g",
-                nano_cpus=1_000_000_000,
-                privileged=False,
-            )
+            container = client.containers.create(image, **container_options)
             container.start()
-            if repo_archive is not None and not container.put_archive("/work", repo_archive):
-                raise RepositoryError("Docker could not copy the repository into /work.")
+            # /work cannot be the working directory until this command creates it.
+            mkdir_result = container.exec_run(
+                ["mkdir", "-p", "/work"],
+                workdir="/",
+            )
+            if mkdir_result.exit_code != 0:
+                details = _output_text(mkdir_result.output).strip()
+                raise DockerExecutionError(
+                    f"Could not create /work in the container: {details or 'mkdir failed'}"
+                )
+            if repo_archive is not None:
+                try:
+                    copied = container.put_archive("/work", repo_archive)
+                except docker.errors.DockerException as exc:
+                    raise RepositoryError(
+                        f"Could not copy the repo into the container.\nDocker details: {exc}"
+                    ) from exc
+                if not copied:
+                    raise RepositoryError(
+                        "Could not copy the repo into the container.\n"
+                        "Docker details: put_archive returned no success."
+                    )
+            if repo is not None:
+                typer.echo(
+                    f"Copied {copied_file_count} "
+                    f"{'file' if copied_file_count == 1 else 'files'} "
+                    f"({copied_byte_count} bytes); skipped {skipped_file_count} "
+                    f"{'file' if skipped_file_count == 1 else 'files'}."
+                )
         except RepositoryError:
             raise
         except docker.errors.DockerException as exc:
             raise DockerExecutionError(f"Could not prepare the Docker container: {exc}") from exc
 
-        for command in commands:
+        try:
+            shell = _PersistentShell(container)
+        except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
+            raise DockerExecutionError(
+                f"Could not start the persistent container shell: {exc}"
+            ) from exc
+        command_run_started_at = time.monotonic()
+        current_directory = "."
+        current_python_environment = "default"
+        failed_contexts: list[tuple[str, str, bool, int]] = []
+        probed_variables: list[str] = []
+        active_placeholders: set[str] = set()
+        probe_attempts = 0
+        installed_node_version = (
+            _container_node_version(container) if node_engine is not None else None
+        )
+        node_version_warning = _node_version_warning(
+            node_engine,
+            installed_node_version,
+        )
+        for index, step in enumerate(steps):
+            if step.status != "Not run":
+                continue
+            if keep_going and failed_contexts:
+                next_directory = _directory_after_cd(
+                    current_directory,
+                    step.command,
+                )
+                step_python_environment = _python_environment_after(
+                    step.command,
+                    current_directory,
+                    current_python_environment,
+                )
+                blocker = next(
+                    (
+                        failed_index
+                        for (
+                            failed_directory,
+                            failed_environment,
+                            failed_python,
+                            failed_index,
+                        ) in failed_contexts
+                        if next_directory is None
+                        and (
+                            current_directory == failed_directory
+                            or (
+                                failed_python
+                                and _uses_python_environment(step.command)
+                                and step_python_environment == failed_environment
+                            )
+                        )
+                    ),
+                    None,
+                )
+                if blocker is not None:
+                    step.status = f"Not run (blocked by step {blocker})"
+                    typer.echo(
+                        f"[NOT RUN] {_mask_secrets(step.command, secrets)} "
+                        f"(blocked by step {blocker})"
+                    )
+                    continue
+                step.ran_despite_failure = True
+            else:
+                step_python_environment = _python_environment_after(
+                    step.command,
+                    current_directory,
+                    current_python_environment,
+                )
             started_at = time.monotonic()
-            try:
-                result = _exec_command(container, command)
-            except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
-                raise DockerExecutionError(f"Could not execute command in Docker: {exc}") from exc
+            result: Optional[_CommandResult] = None
+            diagnosis: Optional[Diagnosis] = None
+            while True:
+                effective_timeout = timeout_seconds
+                timeout_kind = "command"
+                if total_timeout is not None:
+                    remaining_total = total_timeout - (
+                        time.monotonic() - command_run_started_at
+                    )
+                    if remaining_total <= 0:
+                        result = _CommandResult(
+                            exit_code=124,
+                            output="",
+                            timed_out=True,
+                            timeout_kind="total",
+                        )
+                        effective_timeout = total_timeout
+                        timeout_kind = "total"
+                    elif remaining_total <= timeout_seconds:
+                        effective_timeout = remaining_total
+                        timeout_kind = "total"
 
-            elapsed = time.monotonic() - started_at
+                progress = _LiveProgress(_mask_secrets(step.command, secrets))
+                try:
+                    if result is None or result.exit_code == 0:
+                        result = shell.run(
+                            step.command,
+                            timeout_seconds=effective_timeout,
+                            timeout_kind=timeout_kind,
+                            progress_callback=progress.update,
+                        )
+                except (
+                    docker.errors.DockerException,
+                    requests.exceptions.RequestException,
+                ) as exc:
+                    raise DockerExecutionError(
+                        f"Could not execute command in Docker: {exc}"
+                    ) from exc
+                finally:
+                    progress.clear()
+
+                result.output = _sanitize_output(result.output, secrets)
+                result.diagnostic_output = _sanitize_output(
+                    result.diagnostic_output,
+                    secrets,
+                )
+                step.elapsed = time.monotonic() - started_at
+                if result.exit_code == 0:
+                    diagnosis = None
+                    break
+
+                cd_diagnosis = (
+                    _missing_repo_cd_diagnosis(
+                        step.command,
+                        repo,
+                        result.output,
+                    )
+                    if repo is not None
+                    else None
+                )
+                if result.timed_out:
+                    diagnosis = _timeout_diagnosis(
+                        result.last_output_age,
+                        result.timeout_kind,
+                    )
+                elif cd_diagnosis is not None:
+                    diagnosis = cd_diagnosis
+                elif result.exit_code is not None:
+                    diagnosis = diagnose(
+                        step.command,
+                        result.exit_code,
+                        result.diagnostic_output or result.output,
+                    )
+
+                variable = missing_environment_variable(
+                    result.diagnostic_output or result.output
+                )
+                if (
+                    not probe_env
+                    or diagnosis is None
+                    or not diagnosis.title.startswith(
+                        "Required environment variable"
+                    )
+                    or variable is None
+                ):
+                    break
+                if variable in probed_variables:
+                    break
+                probed_variables.append(variable)
+                step.probed_variables.append(variable)
+                if probe_attempts >= _MAX_ENV_PROBES:
+                    break
+
+                if total_timeout is not None:
+                    remaining_total = total_timeout - (
+                        time.monotonic() - command_run_started_at
+                    )
+                    if remaining_total <= 0:
+                        result = _CommandResult(
+                            exit_code=124,
+                            output="",
+                            timed_out=True,
+                            timeout_kind="total",
+                        )
+                        diagnosis = _timeout_diagnosis(None, "total")
+                        step.elapsed = time.monotonic() - started_at
+                        break
+                    probe_timeout = min(timeout_seconds, remaining_total)
+                else:
+                    probe_timeout = timeout_seconds
+
+                typer.echo(
+                    f"[PROBE] Retrying README step "
+                    f"{_readme_failure_number(steps, index)} with a placeholder "
+                    f"for {variable}."
+                )
+                try:
+                    probe_result = shell.run(
+                        f"export {variable}={shlex.quote(_ENV_PROBE_PLACEHOLDER)}",
+                        timeout_seconds=probe_timeout,
+                        timeout_kind="total" if total_timeout is not None else "command",
+                    )
+                except (
+                    docker.errors.DockerException,
+                    requests.exceptions.RequestException,
+                ) as exc:
+                    raise DockerExecutionError(
+                        f"Could not set a probe placeholder for {variable}: {exc}"
+                    ) from exc
+                if probe_result.timed_out:
+                    result = probe_result
+                    effective_timeout = probe_timeout
+                    diagnosis = _timeout_diagnosis(
+                        probe_result.last_output_age,
+                        probe_result.timeout_kind,
+                    )
+                    step.elapsed = time.monotonic() - started_at
+                    break
+                if probe_result.exit_code != 0:
+                    raise DockerExecutionError(
+                        f"Could not set a probe placeholder for {variable}."
+                    )
+                active_placeholders.add(variable)
+                probe_attempts += 1
+                result = None
+
+            elapsed = step.elapsed
             if result.exit_code == 0:
-                typer.echo(f"[PASS] {command} ({elapsed:.2f}s)")
+                step.status = "PASS"
+                step.exit_code = result.exit_code
+                step.output_tail = result.output
+                step.passed_with_placeholders = bool(active_placeholders)
+                step_directory = _directory_after_cd(
+                    current_directory,
+                    step.command,
+                )
+                if step_directory is not None:
+                    current_directory = step_directory
+                current_python_environment = step_python_environment
+                labels = []
+                if step.ran_despite_failure:
+                    labels.append("ran despite earlier failure")
+                if step.passed_with_placeholders:
+                    labels.append("passed with placeholders")
+                label = f" ({'; '.join(labels)})" if labels else ""
+                prefix = "[setup-doctor prerequisite] " if step.is_prerequisite else ""
+                typer.echo(
+                    f"[PASS] {prefix}{_mask_secrets(step.command, secrets)}{label} "
+                    f"({elapsed:.2f}s)"
+                )
+                if step.is_prerequisite and node_engine is not None:
+                    installed_node_version = _container_node_version(container)
+                    node_version_warning = _node_version_warning(
+                        node_engine,
+                        installed_node_version,
+                    )
                 continue
 
-            _report_failure(
-                command,
+            environment_failure = step.is_prerequisite or (
+                diagnosis is not None
+                and diagnosis.title.startswith(
+                    "The container image does not include "
+                )
+            )
+            step.status = (
+                "environment"
+                if environment_failure
+                else "timeout"
+                if result.timed_out
+                else "FAIL"
+            )
+            step.exit_code = result.exit_code
+            step.output_tail = result.output
+            step.diagnosis = _report_failure(
+                step.command,
                 result.exit_code,
                 result.output,
                 elapsed,
                 timed_out=result.timed_out,
+                diagnostic_output=result.diagnostic_output,
+                diagnosis_override=diagnosis,
+                timeout_seconds=effective_timeout,
+                timeout_kind=result.timeout_kind,
+                last_output_age=result.last_output_age,
+                secrets=secrets,
+                ran_despite_failure=step.ran_despite_failure,
+                environment_failure=environment_failure,
+                is_prerequisite=step.is_prerequisite,
             )
-            return False
-        return True
+            failed_contexts.append(
+                (
+                    current_directory,
+                    step_python_environment,
+                    _uses_python_environment(step.command),
+                    index + 1,
+                )
+            )
+            current_python_environment = step_python_environment
+            for blocked_step in steps[index + 1 :]:
+                if not keep_going and blocked_step.status == "Not run":
+                    blocked_step.status = f"Not run (blocked by step {index + 1})"
+                    typer.echo(
+                        f"[NOT RUN] {_mask_secrets(blocked_step.command, secrets)} "
+                        f"(blocked by step {index + 1})"
+                    )
+            if not keep_going or result.timed_out:
+                if keep_going and result.timed_out:
+                    for blocked_step in steps[index + 1 :]:
+                        if blocked_step.status == "Not run":
+                            blocked_step.status = (
+                                f"Not run (blocked by step {index + 1})"
+                            )
+                            typer.echo(
+                                f"[NOT RUN] {_mask_secrets(blocked_step.command, secrets)} "
+                                f"(blocked by step {index + 1})"
+                            )
+                break
+        run_completed = True
     finally:
+        if shell is not None:
+            try:
+                shell.close()
+            except Exception as exc:
+                run_completed = False
+                typer.echo(f"Warning: could not close container shell: {exc}", err=True)
         if container is not None:
             try:
                 container.remove(force=True)
-            except docker.errors.DockerException as exc:
+            except Exception as exc:
+                run_completed = False
                 typer.echo(f"Warning: could not remove Docker container: {exc}", err=True)
-        try:
-            client.close()
-        except docker.errors.DockerException as exc:
-            typer.echo(f"Warning: could not close Docker client: {exc}", err=True)
+        if client is not None:
+            try:
+                client.close()
+            except Exception as exc:
+                run_completed = False
+                typer.echo(f"Warning: could not close Docker client: {exc}", err=True)
+        if report_path is not None:
+            write_report(
+                report_path,
+                steps,
+                found_outside_section,
+                run_completed=run_completed,
+                image=image,
+                environment_names=environment_names,
+                secrets=secrets,
+                probed_variables=probed_variables,
+                node_version_warning=node_version_warning,
+                node_engine=node_engine,
+            )
+    if probed_variables:
+        typer.echo(
+            "Warning: steps passed only with placeholders are not verified "
+            "with real environment values."
+        )
+        typer.echo(f"Variables this project needs: {', '.join(probed_variables)}")
+        typer.echo("Generated .env.example:")
+        typer.echo(_probe_env_example(probed_variables))
+    return RunResult(
+        steps=steps,
+        completed=run_completed,
+        probed_variables=probed_variables,
+        node_version_warning=node_version_warning,
+    )
