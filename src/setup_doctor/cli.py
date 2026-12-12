@@ -122,9 +122,9 @@ def _result_payload(
         labels = []
         if step.ran_despite_failure:
             labels.append("ran despite earlier failure")
-        if step.passed_with_placeholders:
-            labels.append("passed with placeholders")
-        suffix = f" ({'; '.join(labels)})" if labels else ""
+        if step.used_placeholder_variables:
+            labels.append("with placeholder variables")
+        suffix = " " + " ".join(f"({item})" for item in labels) if labels else ""
         return f"{step.status}{suffix}"
 
     return {
@@ -146,6 +146,7 @@ def _result_payload(
                 "ran_despite_failure": step.ran_despite_failure,
                 "is_prerequisite": step.is_prerequisite,
                 "passed_with_placeholders": step.passed_with_placeholders,
+                "used_placeholder_variables": step.used_placeholder_variables,
                 "probed_variables": step.probed_variables,
                 "diagnosis": (
                     {
@@ -309,7 +310,8 @@ def run(
             image_reason = "using the explicitly requested --image value."
         node_engine = node_engine_requirement(project_root)
         add_node_prerequisite = (
-            not no_prereqs and needs_node_prerequisite(project_root, image)
+            not no_prereqs
+            and needs_node_prerequisite(project_root, image, commands)
         )
     except OSError as exc:
         typer.echo(f"Could not inspect project runtime metadata: {exc}", err=True)
@@ -486,6 +488,7 @@ def run(
                     env_file_path=env_file,
                     probe_env=probe_env,
                     node_engine=node_engine,
+                    project_root=project_root,
                 )
         else:
             run_result = run_commands(
@@ -505,6 +508,7 @@ def run(
                 env_file_path=env_file,
                 probe_env=probe_env,
                 node_engine=node_engine,
+                project_root=project_root,
             )
         steps = run_result.steps
     except DockerUnavailableError as exc:

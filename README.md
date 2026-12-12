@@ -29,9 +29,11 @@ setup-doctor run README.md --repo . --yes
 ```
 
 Without `--image`, setup-doctor checks `.python-version`, `runtime.txt`,
-`pyproject.toml`, `Pipfile`, and a Node `package.json` when the project has no
-Python files. It prints the selected image and the metadata behind that choice.
-Use `--image` to override it.
+`pyproject.toml`, `Pipfile`, and a root Node `package.json` when the project has
+no Python files. For the optional Node prerequisite, it also searches for
+`package.json` up to two directory levels deep and checks whether README commands
+start with npm, npx, yarn, or pnpm. It prints the selected image and the metadata
+behind that choice. Use `--image` to override it.
 
 To install a local checkout for development, run `pipx install .` from the
 repository root. The CLI is also available with `pip install .`.
@@ -124,12 +126,20 @@ discovers up to 15 new variables, then prints their names and a generated
 with placeholders; this does not verify that real credentials or values work.
 Probe values are never shown in output or reports.
 
+When Python reports a missing module, setup-doctor maps known import names to
+their PyPI distribution names (for example, `rest_framework.serializers` maps
+to `djangorestframework`). It cross-checks local `requirements*.txt`,
+`pyproject.toml`, and `Pipfile` entries and points out when a listed dev
+requirements file is not installed by the README. Unknown import names are not
+guessed as PyPI package names.
+
 Use `--keep-going` to attempt later commands after a failure when they are
 independent. Commands in the same working directory are treated as dependent,
 as are Python-environment commands following a Python setup failure. A
 successful `cd` to another folder allows independent setup there to run; these
-steps are labeled `ran despite earlier failure`. Without this option, execution
-stops after the first failure.
+steps are labeled `ran despite earlier failure`. When placeholders are also in
+use, they are separately labeled `with placeholder variables`. Without this
+option, execution stops after the first failure.
 
 After a failure, setup-doctor prints a rule-based **What to fix in your
 README** list. Suggestions are informational only and are never run.

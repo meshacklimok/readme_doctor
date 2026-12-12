@@ -103,6 +103,7 @@ class StepResult:
     ran_despite_failure: bool = False
     is_prerequisite: bool = False
     passed_with_placeholders: bool = False
+    used_placeholder_variables: bool = False
     probed_variables: list[str] = field(default_factory=list)
 
 
@@ -752,6 +753,8 @@ class _PersistentShell:
                 "--norc",
                 "-c",
                 "stty -echo; "
+                "export PS1='' PS2='' PROMPT_COMMAND='' "
+                "VIRTUAL_ENV_DISABLE_PROMPT=1; "
                 f"printf '\\n{self.ready_marker}:ready\\n'; "
                 "exec /bin/bash --noprofile --norc -s",
             ],
@@ -980,13 +983,16 @@ def _report_failure(
     ran_despite_failure: bool = False,
     environment_failure: bool = False,
     is_prerequisite: bool = False,
+    used_placeholder_variables: bool = False,
 ) -> Optional[Diagnosis]:
     secrets = secrets or []
     display_command = _mask_secrets(command, secrets)
     labels = []
     if ran_despite_failure:
         labels.append("ran despite earlier failure")
-    label = f" ({'; '.join(labels)})" if labels else ""
+    label = f" ({labels[0]})" if labels else ""
+    if used_placeholder_variables:
+        label += " (with placeholder variables)"
     prefix = " [setup-doctor prerequisite]" if is_prerequisite else ""
     if environment_failure:
         typer.echo(f"[ENVIRONMENT]{prefix} {display_command}{label} ({elapsed:.2f}s)")
@@ -1109,7 +1115,7 @@ def _readme_improvements(
             suggestion = "The README refers to a folder that isn't in the repo."
         elif title == "A Python dependency is missing":
             suggestion = (
-                "List the missing Python dependency and the command that installs it."
+                step.diagnosis.readme_suggestion or step.diagnosis.fix
             )
         elif title == "Python build tools are missing":
             suggestion = (
@@ -1260,9 +1266,9 @@ def write_report(
             labels.append("[setup-doctor prerequisite]")
         if step.ran_despite_failure:
             labels.append("ran despite earlier failure")
-        if step.passed_with_placeholders:
-            labels.append("passed with placeholders")
-        label = f" ({'; '.join(labels)})" if labels else ""
+        if step.used_placeholder_variables:
+            labels.append("with placeholder variables")
+        label = " " + " ".join(f"({item})" for item in labels) if labels else ""
         report_lines.extend(
             [
                 f"## Step {index}: {step.status}{label}",
@@ -1337,7 +1343,7 @@ def write_report(
                 "## Environment variable probe",
                 "",
                 "Warning: Probe values are placeholders. Steps marked "
-                "`PASS (with placeholders)` are not verified with real values.",
+                "`with placeholder variables` are not verified with real values.",
                 "",
                 f"Variables this project needs: {', '.join(probed_variables)}",
                 "",
@@ -1369,6 +1375,7 @@ def run_commands(
     env_file_path: Optional[Path] = None,
     probe_env: bool = False,
     node_engine: Optional[str] = None,
+    project_root: Optional[Path] = None,
 ) -> RunResult:
     """Run commands sequentially in one resource-limited container."""
     planned_steps = plan_steps(
@@ -1646,6 +1653,8 @@ def run_commands(
                         step.command,
                         result.exit_code,
                         result.diagnostic_output or result.output,
+                        project_root=project_root,
+                        readme_commands=commands,
                     )
 
                 variable = missing_environment_variable(
@@ -1720,12 +1729,13 @@ def run_commands(
                 probe_attempts += 1
                 result = None
 
+            step.used_placeholder_variables = bool(active_placeholders)
             elapsed = step.elapsed
             if result.exit_code == 0:
                 step.status = "PASS"
                 step.exit_code = result.exit_code
                 step.output_tail = result.output
-                step.passed_with_placeholders = bool(active_placeholders)
+                step.passed_with_placeholders = step.used_placeholder_variables
                 step_directory = _directory_after_cd(
                     current_directory,
                     step.command,
@@ -1736,9 +1746,9 @@ def run_commands(
                 labels = []
                 if step.ran_despite_failure:
                     labels.append("ran despite earlier failure")
-                if step.passed_with_placeholders:
-                    labels.append("passed with placeholders")
-                label = f" ({'; '.join(labels)})" if labels else ""
+                if step.used_placeholder_variables:
+                    labels.append("with placeholder variables")
+                label = " " + " ".join(f"({item})" for item in labels) if labels else ""
                 prefix = "[setup-doctor prerequisite] " if step.is_prerequisite else ""
                 typer.echo(
                     f"[PASS] {prefix}{_mask_secrets(step.command, secrets)}{label} "
@@ -1782,6 +1792,7 @@ def run_commands(
                 ran_despite_failure=step.ran_despite_failure,
                 environment_failure=environment_failure,
                 is_prerequisite=step.is_prerequisite,
+                used_placeholder_variables=step.used_placeholder_variables,
             )
             failed_contexts.append(
                 (

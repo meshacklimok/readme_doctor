@@ -1,7 +1,9 @@
 """Rule-based diagnoses for common Python setup failures."""
 
+import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Pattern
 
 
@@ -12,6 +14,7 @@ class Diagnosis:
     title: str
     explanation: str
     fix: str
+    readme_suggestion: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -48,12 +51,6 @@ _RULES = [
         "A native extension needs the Python headers and a C compiler to build.",
         "Install the build tools and Python headers: "
         "apt-get install build-essential python3-dev",
-    ),
-    _Rule(
-        re.compile(r"No module named ['\"]?([A-Za-z0-9_.-]+)", re.IGNORECASE),
-        "A Python dependency is missing",
-        "The command tried to import a Python module that is not installed.",
-        "Install the missing package with: python -m pip install {capture}",
     ),
     _Rule(
         re.compile(r"\bpip(?:3)?\s*:\s*(?:command )?not found\b", re.IGNORECASE),
@@ -132,6 +129,52 @@ _RULES = [
     ),
 ]
 
+_MISSING_PYTHON_MODULE = re.compile(
+    r"No module named ['\"]?([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+_IMPORT_TO_DISTRIBUTION: dict[str, str] = {
+    "rest_framework": "djangorestframework",
+    "yaml": "PyYAML",
+    "pil": "Pillow",
+    "cv2": "opencv-python",
+    "bs4": "beautifulsoup4",
+    "sklearn": "scikit-learn",
+    "dotenv": "python-dotenv",
+    "jwt": "PyJWT",
+    "mysqldb": "mysqlclient",
+    "psycopg2": "psycopg2-binary",
+    "corsheaders": "django-cors-headers",
+    "crispy_forms": "django-crispy-forms",
+    "django_filters": "django-filter",
+    "storages": "django-storages",
+    "decouple": "python-decouple",
+    "environ": "django-environ",
+    "magic": "python-magic",
+    "dateutil": "python-dateutil",
+    "attr": "attrs",
+    "google.protobuf": "protobuf",
+    "openssl": "pyOpenSSL",
+    "crypto": "pycryptodome",
+    "serial": "pyserial",
+    "usb": "pyusb",
+    "skimage": "scikit-image",
+    "socks": "PySocks",
+    "django": "Django",
+    "flask": "Flask",
+    "numpy": "numpy",
+    "pandas": "pandas",
+    "pytest": "pytest",
+    "requests": "requests",
+    "sqlalchemy": "SQLAlchemy",
+}
+_REQUIREMENTS_SKIP_DIRECTORIES = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+}
 _ENVIRONMENT_VARIABLE_NAME = r"([A-Z][A-Z0-9_]{2,})"
 _KEY_ERROR_VARIABLE_NAME = r"([A-Z][A-Z0-9_]*)"
 _ENVIRONMENT_VARIABLE_PATTERNS = (
@@ -193,6 +236,177 @@ def missing_environment_variable(output: str) -> Optional[str]:
     return None
 
 
+def _distribution_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).casefold()
+
+
+def _distribution_for_import(import_name: str) -> tuple[str, Optional[str]]:
+    first_segment = import_name.split(".", maxsplit=1)[0]
+    normalized_import = import_name.casefold().replace("_", "-")
+    mappings = sorted(
+        _IMPORT_TO_DISTRIBUTION.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    for mapped_import, distribution in mappings:
+        normalized_mapping = mapped_import.casefold().replace("_", "-")
+        if (
+            normalized_import == normalized_mapping
+            or normalized_import.startswith(normalized_mapping + ".")
+        ):
+            return first_segment, distribution
+    return first_segment, None
+
+
+def _requirement_name(line: str) -> Optional[str]:
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    egg = re.search(r"#egg=([A-Za-z0-9._-]+)", line, re.IGNORECASE)
+    if egg is not None:
+        return egg.group(1)
+    line = re.split(r"\s+#", line, maxsplit=1)[0].strip()
+    if line.startswith("-e "):
+        line = line[3:].strip()
+    elif line.startswith("-"):
+        return None
+    if line.startswith(("git+", "http://", "https://")):
+        return None
+    match = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+    return match.group(1) if match is not None else None
+
+
+def _requirement_file_names(project_root: Path) -> dict[str, set[str]]:
+    files: dict[str, set[str]] = {}
+    for root, directories, filenames in os.walk(project_root):
+        directories[:] = [
+            name
+            for name in directories
+            if name.casefold() not in _REQUIREMENTS_SKIP_DIRECTORIES
+        ]
+        for filename in filenames:
+            normalized_filename = filename.casefold()
+            if not normalized_filename.startswith("requirements") or not normalized_filename.endswith(
+                ".txt"
+            ):
+                continue
+            path = Path(root) / filename
+            if path.is_symlink():
+                continue
+            package_names: set[str] = set()
+            for line in path.read_text(encoding="utf-8").splitlines():
+                package = _requirement_name(line)
+                if package is not None:
+                    package_names.add(_distribution_name(package))
+            relative_path = path.relative_to(project_root).as_posix()
+            files[relative_path] = package_names
+    return files
+
+
+def _pyproject_package_names(project_root: Path) -> set[str]:
+    path = project_root / "pyproject.toml"
+    if not path.is_file() or path.is_symlink():
+        return set()
+    text = path.read_text(encoding="utf-8")
+    package_names: set[str] = set()
+    for match in re.finditer(
+        r"(?ims)^\s*(?:dependencies|dev-dependencies)\s*=\s*\[(.*?)\]",
+        text,
+    ):
+        for item in re.findall(r"['\"]([^'\"]+)['\"]", match.group(1)):
+            package = _requirement_name(item)
+            if package is not None:
+                package_names.add(_distribution_name(package))
+
+    section = ""
+    for line in text.splitlines():
+        table = re.match(r"\s*\[([^\]]+)\]", line)
+        if table is not None:
+            section = table.group(1).casefold()
+            continue
+        if (
+            section == "tool.poetry.dependencies"
+            or section.startswith("tool.poetry.group.")
+            and section.endswith(".dependencies")
+        ):
+            entry = re.match(r"\s*[\"']?([A-Za-z0-9._-]+)[\"']?\s*=", line)
+            if entry is not None and entry.group(1).casefold() != "python":
+                package_names.add(_distribution_name(entry.group(1)))
+    return package_names
+
+
+def _pipfile_package_names(project_root: Path) -> set[str]:
+    path = project_root / "Pipfile"
+    if not path.is_file() or path.is_symlink():
+        return set()
+    package_names: set[str] = set()
+    section = ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        table = re.match(r"\s*\[([^\]]+)\]", line)
+        if table is not None:
+            section = table.group(1).casefold()
+            continue
+        if section not in {"packages", "dev-packages"}:
+            continue
+        entry = re.match(r"\s*[\"']?([A-Za-z0-9._-]+)[\"']?\s*=", line)
+        if entry is not None:
+            package_names.add(_distribution_name(entry.group(1)))
+    return package_names
+
+
+def _requirements_diagnosis(
+    package: str,
+    project_root: Path,
+    readme_commands: list[str],
+) -> tuple[str, str]:
+    requirement_files = _requirement_file_names(project_root)
+    package_key = _distribution_name(package)
+    listed_files = [
+        filename
+        for filename, names in requirement_files.items()
+        if package_key in names
+    ]
+    listed_elsewhere = (
+        package_key in _pyproject_package_names(project_root)
+        or package_key in _pipfile_package_names(project_root)
+    )
+    dev_file = next(
+        (
+            filename
+            for filename in listed_files
+            if Path(filename).name.casefold() == "requirements-dev.txt"
+        ),
+        None,
+    )
+    if dev_file is not None and not any(
+        re.search(
+            r"\bpip(?:\d+(?:\.\d+)?)?\s+install\b.*"
+            r"(?:-r|--requirements?)(?:\s+|=)[^\s]*requirements-dev\.txt",
+            command,
+            re.IGNORECASE | re.DOTALL,
+        )
+        for command in readme_commands
+    ):
+        explanation = (
+            f"{package} is listed in {Path(dev_file).name} but the README does "
+            "not install that file"
+        )
+        suggestion = (
+            f"Document installing {dev_file}, for example: "
+            f"python -m pip install -r {dev_file}."
+        )
+    elif not listed_files and not listed_elsewhere:
+        explanation = f"requirements.txt does not list {package}"
+        suggestion = f"Add {package} to requirements.txt and document its installation."
+    else:
+        explanation = f"{package} is listed but failed to install"
+        suggestion = (
+            f"Check the README's install step for {package} and verify that it "
+            "installs the listed requirements."
+        )
+    return explanation, suggestion
+
+
 def _missing_tool(output: str) -> Optional[tuple[str, str]]:
     if _MISSING_TOOL_CONTEXT.search(output) is None:
         return None
@@ -215,7 +429,13 @@ def _missing_tool(output: str) -> Optional[tuple[str, str]]:
     return None
 
 
-def diagnose(command: str, exit_code: int, output: str) -> Optional[Diagnosis]:
+def diagnose(
+    command: str,
+    exit_code: int,
+    output: str,
+    project_root: Optional[Path] = None,
+    readme_commands: Optional[list[str]] = None,
+) -> Optional[Diagnosis]:
     """Return the first matching common failure diagnosis, if any."""
     if exit_code not in {0, 124} and _MISSING_ENVIRONMENT_CONTEXT.search(output):
         variable = missing_environment_variable(output)
@@ -252,6 +472,41 @@ def diagnose(command: str, exit_code: int, output: str) -> Optional[Diagnosis]:
                 ),
             )
 
+    if exit_code not in {0, 124}:
+        module_match = _MISSING_PYTHON_MODULE.search(output)
+        if module_match is not None:
+            import_name = module_match.group(1)
+            import_root, package = _distribution_for_import(import_name)
+            if package is None:
+                message = (
+                    f"The package that provides {import_root} is not known; "
+                    "check its PyPI name."
+                )
+                return Diagnosis(
+                    "A Python dependency is missing",
+                    f"The command tried to import {import_root}, but it is not installed.",
+                    message,
+                )
+
+            if project_root is not None and project_root.is_dir():
+                explanation, suggestion = _requirements_diagnosis(
+                    package,
+                    project_root,
+                    readme_commands or [],
+                )
+                return Diagnosis(
+                    "A Python dependency is missing",
+                    explanation,
+                    suggestion,
+                    readme_suggestion=suggestion,
+                )
+            return Diagnosis(
+                "A Python dependency is missing",
+                f"The command tried to import {import_root}, but its PyPI package "
+                f"{package} is not installed.",
+                f"Install its PyPI package with: python -m pip install {package}",
+            )
+
     for rule in _RULES:
         if rule.exit_codes:
             if exit_code not in rule.exit_codes:
@@ -262,9 +517,5 @@ def diagnose(command: str, exit_code: int, output: str) -> Optional[Diagnosis]:
         if match is None:
             continue
 
-        fix = rule.fix
-        if "{capture}" in fix and match.lastindex:
-            module = match.group(1).replace("-", "_")
-            fix = fix.format(capture=module)
-        return Diagnosis(rule.title, rule.explanation, fix)
+        return Diagnosis(rule.title, rule.explanation, rule.fix)
     return None

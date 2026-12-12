@@ -24,7 +24,7 @@ from setup_doctor.diagnose import diagnose
         (
             "ModuleNotFoundError: No module named 'yaml'",
             "A Python dependency is missing",
-            "pip install yaml",
+            "pip install PyYAML",
         ),
         (
             "sh: pip: not found",
@@ -105,6 +105,139 @@ def test_does_not_infer_timeout_from_output_text() -> None:
 
 def test_returns_none_for_unknown_error() -> None:
     assert diagnose("setup", 9, "Unexpected failure while parsing a config file.") is None
+
+
+@pytest.mark.parametrize(
+    ("import_name", "package"),
+    [
+        ("rest_framework.serializers", "djangorestframework"),
+        ("yaml", "PyYAML"),
+        ("PIL.Image", "Pillow"),
+        ("cv2", "opencv-python"),
+        ("bs4", "beautifulsoup4"),
+        ("sklearn.metrics", "scikit-learn"),
+        ("dotenv", "python-dotenv"),
+        ("jwt", "PyJWT"),
+        ("MySQLdb", "mysqlclient"),
+        ("psycopg2", "psycopg2-binary"),
+        ("corsheaders", "django-cors-headers"),
+        ("crispy_forms", "django-crispy-forms"),
+        ("django_filters", "django-filter"),
+        ("storages", "django-storages"),
+        ("decouple", "python-decouple"),
+        ("environ", "django-environ"),
+        ("magic", "python-magic"),
+        ("dateutil", "python-dateutil"),
+        ("attr", "attrs"),
+        ("google.protobuf", "protobuf"),
+        ("OpenSSL", "pyOpenSSL"),
+        ("Crypto", "pycryptodome"),
+        ("serial", "pyserial"),
+        ("usb", "pyusb"),
+        ("skimage", "scikit-image"),
+        ("socks", "PySocks"),
+    ],
+)
+def test_missing_module_maps_to_its_pypi_distribution(
+    import_name: str, package: str
+) -> None:
+    result = diagnose(
+        "python -c 'import module'",
+        1,
+        f"ModuleNotFoundError: No module named '{import_name}'",
+    )
+
+    assert result is not None
+    assert result.title == "A Python dependency is missing"
+    assert f"python -m pip install {package}" in result.fix
+
+
+def test_unknown_missing_module_does_not_guess_a_pypi_name() -> None:
+    result = diagnose(
+        "python -c 'import obscure_pkg.submodule'",
+        1,
+        "ModuleNotFoundError: No module named 'obscure_pkg.submodule'",
+    )
+
+    assert result is not None
+    assert "package that provides obscure_pkg is not known" in result.fix
+    assert "pip install obscure_pkg" not in result.fix
+
+
+def test_missing_module_cross_checks_requirements_and_readme_commands(tmp_path) -> None:
+    (tmp_path / "requirements-dev.txt").write_text(
+        "DJANGORESTFRAMEWORK>=3\n",
+        encoding="utf-8",
+    )
+    output = "ModuleNotFoundError: No module named 'rest_framework.serializers'"
+
+    diagnosis = diagnose(
+        "python manage.py check",
+        1,
+        output,
+        project_root=tmp_path,
+        readme_commands=["python -m pip install -r requirements.txt"],
+    )
+
+    assert diagnosis is not None
+    assert diagnosis.explanation == (
+        "djangorestframework is listed in requirements-dev.txt but the README "
+        "does not install that file"
+    )
+    assert "python -m pip install -r requirements-dev.txt" in diagnosis.fix
+    assert diagnosis.readme_suggestion == diagnosis.fix
+
+
+def test_missing_module_not_listed_recommends_requirements_txt(tmp_path) -> None:
+    diagnosis = diagnose(
+        "python -c 'import rest_framework'",
+        1,
+        "ModuleNotFoundError: No module named 'rest_framework'",
+        project_root=tmp_path,
+    )
+
+    assert diagnosis is not None
+    assert diagnosis.explanation == (
+        "requirements.txt does not list djangorestframework"
+    )
+    assert diagnosis.fix == (
+        "Add djangorestframework to requirements.txt and document its installation."
+    )
+
+
+@pytest.mark.parametrize(
+    ("filename", "contents"),
+    [
+        ("requirements.txt", "PYTHON_DOTENV>=1.0\n"),
+        ("backend/requirements.txt", "PYTHON_DOTENV>=1.0\n"),
+        (
+            "pyproject.toml",
+            '[project]\ndependencies = ["PyYAML>=6"]\n',
+        ),
+        ("Pipfile", '[packages]\nPyYAML = ">=6"\n'),
+    ],
+)
+def test_missing_module_detects_packages_in_supported_manifests(
+    tmp_path, filename: str, contents: str
+) -> None:
+    manifest = tmp_path / filename
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(contents, encoding="utf-8")
+    import_name = "dotenv" if "DOTENV" in contents else "yaml"
+    output = f"ModuleNotFoundError: No module named '{import_name}'"
+
+    diagnosis = diagnose(
+        "python -c 'import module'",
+        1,
+        output,
+        project_root=tmp_path,
+        readme_commands=["python -m pip install -r requirements.txt"],
+    )
+
+    assert diagnosis is not None
+    package = "python-dotenv" if import_name == "dotenv" else "PyYAML"
+    assert diagnosis.explanation == f"{package} is listed but failed to install"
+    assert diagnosis.readme_suggestion == diagnosis.fix
 
 
 @pytest.mark.parametrize(

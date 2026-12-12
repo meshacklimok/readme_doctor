@@ -75,12 +75,20 @@ def choose_image(project_root: Path) -> tuple[str, str]:
     return _DEFAULT_IMAGE, "no supported runtime version was found; using the default image."
 
 
-def needs_node_prerequisite(project_root: Path, image: str) -> bool:
-    """Return whether a mixed Python/Node project needs Node added to its image."""
+def needs_node_prerequisite(
+    project_root: Path,
+    image: str,
+    commands: Optional[list[str]] = None,
+) -> bool:
+    """Return whether README commands need Node in an image that lacks it."""
+    has_readme_node_command = any(
+        re.match(r"^\s*(?:npm|npx|yarn|pnpm)(?:\s|$)", command, re.IGNORECASE)
+        is not None
+        for command in commands or []
+    )
     return (
         "node" not in image.casefold()
-        and (project_root / "package.json").is_file()
-        and _has_python_files(project_root)
+        and (_has_node_package_json(project_root) or has_readme_node_command)
     )
 
 
@@ -133,4 +141,20 @@ def _has_python_files(project_root: Path) -> bool:
         ]
         if any(filename.endswith(".py") for filename in filenames):
             return True
+    return False
+
+
+def _has_node_package_json(project_root: Path) -> bool:
+    for root, directories, filenames in os.walk(project_root):
+        relative = Path(root).relative_to(project_root)
+        depth = len(relative.parts)
+        directories[:] = [
+            name
+            for name in directories
+            if name.casefold() != "node_modules" and name not in _SKIP_DIRECTORIES
+        ]
+        if depth <= 2 and "package.json" in filenames:
+            return True
+        if depth >= 2:
+            directories.clear()
     return False

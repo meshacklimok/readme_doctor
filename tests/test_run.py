@@ -234,6 +234,10 @@ def test_run_reports_all_steps_passing_and_reuses_container(tmp_path, monkeypatc
         "-c",
     ]
     assert "stty -echo;" in client.api.create_options["cmd"][4]
+    assert "PS1=''" in client.api.create_options["cmd"][4]
+    assert "PS2=''" in client.api.create_options["cmd"][4]
+    assert "PROMPT_COMMAND=''" in client.api.create_options["cmd"][4]
+    assert "VIRTUAL_ENV_DISABLE_PROMPT=1" in client.api.create_options["cmd"][4]
     assert client.pulled_images == ["python:3.12-slim"]
     assert client.create_options["command"] == ["sleep", "infinity"]
     assert container.events == ["create", "start", "mkdir", "shell"]
@@ -305,6 +309,7 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
         "ran_despite_failure",
         "is_prerequisite",
         "passed_with_placeholders",
+        "used_placeholder_variables",
         "probed_variables",
         "diagnosis",
     }
@@ -313,6 +318,7 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
     assert step["ran_despite_failure"] is False
     assert step["is_prerequisite"] is False
     assert step["passed_with_placeholders"] is False
+    assert step["used_placeholder_variables"] is False
     assert step["probed_variables"] == []
     assert isinstance(step["duration"], float)
     assert step["exit_code"] == 0
@@ -650,6 +656,7 @@ def test_keep_going_runs_independent_directories_and_labels_them(
             ),
             "--yes",
             "--keep-going",
+            "--no-prereqs",
             "--format",
             "json",
             "--report",
@@ -705,6 +712,7 @@ def test_keep_going_blocks_python_steps_that_share_a_failed_venv(
             ),
             "--yes",
             "--keep-going",
+            "--no-prereqs",
         ],
     )
 
@@ -741,6 +749,7 @@ def test_keep_going_runs_python_steps_in_a_distinct_activated_venv(
             ),
             "--yes",
             "--keep-going",
+            "--no-prereqs",
         ],
     )
 
@@ -944,6 +953,53 @@ def test_missing_environment_failure_suggests_readme_updates(
     ]
 
 
+def test_missing_module_report_uses_requirements_cross_check(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "django-project"
+    project.mkdir()
+    (project / "requirements-dev.txt").write_text(
+        "djangorestframework>=3\n",
+        encoding="utf-8",
+    )
+    readme = project / "README.md"
+    readme.write_text(
+        "# Install\n\n```sh\npython manage.py check\n```\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer(
+        [_result(1, b"ModuleNotFoundError: No module named 'rest_framework.serializers'")]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "missing-package.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(readme),
+            "--repo",
+            str(project),
+            "--yes",
+            "--report",
+            str(report_path),
+        ],
+    )
+    report = report_path.read_text(encoding="utf-8")
+
+    assert result.exit_code == 1
+    assert (
+        "djangorestframework is listed in requirements-dev.txt but the README "
+        "does not install that file"
+    ) in result.output
+    assert (
+        "- Document installing requirements-dev.txt, for example: "
+        "python -m pip install -r requirements-dev.txt."
+    ) in result.output
+    assert "Document installing requirements-dev.txt" in report
+
+
 def test_probe_env_retries_with_hidden_placeholder_and_reports_variable_names(
     tmp_path, monkeypatch
 ) -> None:
@@ -978,9 +1034,10 @@ def test_probe_env_retries_with_hidden_placeholder_and_reports_variable_names(
     assert payload["probed_environment_variables"] == ["SECRET_KEY"]
     assert payload["probe_env_example"].endswith("SECRET_KEY=")
     assert "# Placeholders were used" in payload["probe_env_example"]
-    assert payload["steps"][0]["status"] == "PASS (passed with placeholders)"
+    assert payload["steps"][0]["status"] == "PASS (with placeholder variables)"
     assert payload["steps"][0]["probed_variables"] == ["SECRET_KEY"]
-    assert payload["steps"][1]["status"] == "PASS (passed with placeholders)"
+    assert payload["steps"][0]["used_placeholder_variables"] is True
+    assert payload["steps"][1]["status"] == "PASS (with placeholder variables)"
     assert "Variables this project needs: SECRET_KEY" in result.output
     assert "passed only with placeholders" in result.output
     assert "Variables this project needs: SECRET_KEY" in report
@@ -988,6 +1045,57 @@ def test_probe_env_retries_with_hidden_placeholder_and_reports_variable_names(
     assert "setup-doctor-placeholder" not in result.output
     assert "setup-doctor-placeholder" not in report
     assert any("export SECRET_KEY=" in command for command in container.commands)
+
+
+def test_keep_going_label_separates_failure_and_placeholder_context(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [
+            _result(1, b"earlier step failed"),
+            _result(0),
+            _result(1, b"SECRET_KEY must be set"),
+            _result(0),
+        ]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "labels.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(
+                tmp_path,
+                "custom-setup\n"
+                "cd frontend\n"
+                "python manage.py check",
+            ),
+            "--probe-env",
+            "--keep-going",
+            "--yes",
+            "--format",
+            "json",
+            "--report",
+            str(report_path),
+        ],
+    )
+    payload = json.loads(result.stdout)
+    report = report_path.read_text(encoding="utf-8")
+
+    assert result.exit_code == 1
+    assert (
+        "[PASS] python manage.py check (ran despite earlier failure) "
+        "(with placeholder variables)"
+    ) in result.output
+    assert payload["steps"][2]["status"] == (
+        "PASS (ran despite earlier failure) (with placeholder variables)"
+    )
+    assert (
+        "## Step 3: PASS (ran despite earlier failure) "
+        "(with placeholder variables)"
+    ) in report
 
 
 def test_probe_env_stops_when_same_missing_variable_repeats(
@@ -1043,7 +1151,14 @@ def test_missing_runtime_is_environment_in_json_and_not_a_readme_failure(
 
     result = CliRunner().invoke(
         app,
-        ["run", _readme(tmp_path, "npm install"), "--yes", "--format", "json"],
+        [
+            "run",
+            _readme(tmp_path, "npm install"),
+            "--no-prereqs",
+            "--yes",
+            "--format",
+            "json",
+        ],
     )
     payload = json.loads(result.stdout)
 
@@ -1064,10 +1179,14 @@ def test_mixed_python_node_project_lists_and_runs_node_prerequisite(
     project = tmp_path / "mixed"
     project.mkdir()
     (project / "manage.py").write_text("", encoding="utf-8")
-    (project / "package.json").write_text("{}", encoding="utf-8")
+    (project / "frontend").mkdir()
+    (project / "frontend" / "package.json").write_text("{}", encoding="utf-8")
     readme = project / "README.md"
-    readme.write_text("# Install\n\n```sh\nnpm install\n```\n", encoding="utf-8")
-    container = FakeContainer([_result(0), _result(0)])
+    readme.write_text(
+        "# Install\n\n```sh\ncd frontend\nnpm install\n```\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer([_result(0), _result(0), _result(0)])
     client = FakeClient(container)
     monkeypatch.setattr(runner, "_create_client", lambda: client)
     report_path = tmp_path / "prerequisite.md"
@@ -1698,6 +1817,21 @@ def test_real_docker_persistent_shell_state() -> None:
 
 
 @pytest.mark.docker
+def test_real_docker_virtualenv_activation_does_not_leak_prompt() -> None:
+    try:
+        result = runner.run_commands(
+            ["python -m venv /tmp/v && source /tmp/v/bin/activate && false"],
+            image="python:3.12-slim",
+        )
+    except runner.DockerUnavailableError as exc:
+        pytest.skip(str(exc))
+
+    assert result.steps[0].status == "FAIL"
+    assert "bash-" not in result.steps[0].output_tail
+    assert "(v)" not in result.steps[0].output_tail
+
+
+@pytest.mark.docker
 def test_real_docker_compound_failure_preserves_exit_code_and_blocks_later_steps() -> None:
     try:
         result = runner.run_commands(
@@ -1764,7 +1898,13 @@ def test_cache_mounts_named_volumes_and_reuses_existing_pip_volume(
 
     result = CliRunner().invoke(
         app,
-        ["run", _readme(tmp_path, "pip install sample && npm install"), "--yes", "--cache"],
+        [
+            "run",
+            _readme(tmp_path, "pip install sample && npm install"),
+            "--yes",
+            "--no-prereqs",
+            "--cache",
+        ],
     )
 
     assert result.exit_code == 0
@@ -1976,7 +2116,13 @@ def test_run_servers_flag_allows_long_running_commands(tmp_path, monkeypatch) ->
 
     result = CliRunner().invoke(
         app,
-        ["run", _readme(tmp_path, "npm start"), "--yes", "--run-servers"],
+        [
+            "run",
+            _readme(tmp_path, "npm start"),
+            "--yes",
+            "--no-prereqs",
+            "--run-servers",
+        ],
     )
 
     assert result.exit_code == 0

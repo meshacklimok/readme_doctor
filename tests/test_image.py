@@ -89,11 +89,48 @@ def test_mixed_project_needs_node_prerequisite_when_python_image_selected(
     assert needs_node_prerequisite(tmp_path, image)
 
 
-def test_node_prerequisite_is_not_needed_without_mixed_project(tmp_path) -> None:
+def test_node_prerequisite_is_only_needed_when_image_lacks_node(tmp_path) -> None:
     (tmp_path / "package.json").write_text("{}", encoding="utf-8")
 
     assert not needs_node_prerequisite(tmp_path, "node:20-slim")
+    assert needs_node_prerequisite(tmp_path, "python:3.12-slim")
+
+
+def test_node_prerequisite_detects_nested_package_json_and_readme_commands(
+    tmp_path,
+) -> None:
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+
+    assert needs_node_prerequisite(tmp_path, "python:3.12-slim")
+    assert needs_node_prerequisite(
+        tmp_path,
+        "python:3.12-slim",
+        commands=["npm install"],
+    )
+    assert needs_node_prerequisite(
+        tmp_path / "empty-project",
+        "python:3.12-slim",
+        commands=["pnpm install"],
+    )
+
+
+def test_node_package_detection_ignores_node_modules(tmp_path) -> None:
+    (tmp_path / "node_modules" / "dependency").mkdir(parents=True)
+    (tmp_path / "node_modules" / "dependency" / "package.json").write_text(
+        "{}",
+        encoding="utf-8",
+    )
+
     assert not needs_node_prerequisite(tmp_path, "python:3.12-slim")
+
+
+def test_node_package_detection_checks_two_subfolder_levels(tmp_path) -> None:
+    package_directory = tmp_path / "web" / "client"
+    package_directory.mkdir(parents=True)
+    (package_directory / "package.json").write_text("{}", encoding="utf-8")
+
+    assert needs_node_prerequisite(tmp_path, "python:3.12-slim")
 
 
 def test_reads_node_engine_requirement(tmp_path) -> None:
