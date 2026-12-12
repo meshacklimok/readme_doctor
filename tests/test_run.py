@@ -119,20 +119,20 @@ class FakeInteractiveSocket:
         assert marker_match is not None
         self.container.commands.append(command)
         result = self.container.results.pop(0)
+        self.buffer.extend(result.output)
         if result.block:
             self.blocked = True
             return
-        self.buffer.extend(result.output)
         self.buffer.extend(f"\n{marker_match.group(1)}:{result.exit_code}\n".encode())
 
     def recv(self, size: int) -> bytes:
+        if self.buffer:
+            result = bytes(self.buffer[:size])
+            del self.buffer[:size]
+            return result
         if self.blocked:
             raise socket.timeout()
-        if not self.buffer:
-            return b""
-        result = bytes(self.buffer[:size])
-        del self.buffer[:size]
-        return result
+        return b""
 
     def close(self) -> None:
         self.closed = True
@@ -144,17 +144,53 @@ class FakeClient:
         self.pulled_images: list[str] = []
         self.create_options: dict[str, object] = {}
         self.closed = False
+        self.leftover_containers: list[FakeContainer] = []
+        self.container_list_options: dict[str, object] = {}
         self.api = container.client.api
         self.images = SimpleNamespace(pull=self.pulled_images.append)
-        self.containers = SimpleNamespace(create=self._create_container)
+        self.containers = SimpleNamespace(
+            create=self._create_container,
+            list=self._list_containers,
+        )
+        self.volumes = FakeVolumes()
 
     def _create_container(self, image: str, **kwargs: object) -> FakeContainer:
         self.container.events.append("create")
         self.create_options = {"image": image, **kwargs}
         return self.container
 
+    def _list_containers(self, **kwargs: object) -> list[FakeContainer]:
+        self.container_list_options = kwargs
+        return self.leftover_containers
+
     def close(self) -> None:
         self.closed = True
+
+
+class FakeVolume:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.removed = False
+
+    def remove(self, force: bool) -> None:
+        assert force
+        self.removed = True
+
+
+class FakeVolumes:
+    def __init__(self) -> None:
+        self.items: list[FakeVolume] = []
+        self.created: list[str] = []
+
+    def list(self) -> list[FakeVolume]:
+        return self.items
+
+    def create(self, name: str, labels: dict[str, str]) -> FakeVolume:
+        assert labels == {"setup-doctor": "true"}
+        volume = FakeVolume(name)
+        self.items.append(volume)
+        self.created.append(name)
+        return volume
 
 
 def _readme(tmp_path, commands: str = "echo first\necho second") -> str:
@@ -195,7 +231,11 @@ def test_run_reports_all_steps_passing_and_reuses_container(tmp_path, monkeypatc
     assert client.create_options["nano_cpus"] == 1_000_000_000
     assert client.create_options["privileged"] is False
     assert "volumes" not in client.create_options
-    assert "environment" not in client.create_options
+    assert client.create_options["environment"] == {
+        "PIP_PROGRESS_BAR": "off",
+        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "npm_config_progress": "false",
+    }
     assert container.removed
     assert client.closed
     assert "Verdict: A newcomer could follow this README" in result.stdout
@@ -442,20 +482,134 @@ def test_run_stops_at_first_failing_command_and_limits_output(tmp_path, monkeypa
 
 
 def test_run_reports_timeout_and_stops(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(runner, "_COMMAND_TIMEOUT_SECONDS", 0.01)
-    container = FakeContainer([_result(124, b"timed out", block=True)])
+    container = FakeContainer([_result(124, block=True)])
     client = FakeClient(container)
     monkeypatch.setattr(runner, "_create_client", lambda: client)
 
-    result = CliRunner().invoke(app, ["run", _readme(tmp_path, "slow-command"), "--yes"])
+    result = CliRunner().invoke(
+        app,
+        ["run", _readme(tmp_path, "slow-command"), "--yes", "--timeout", "0.01"],
+    )
 
     assert result.exit_code == 1
     assert "timed out after 0.01 seconds" in result.stdout
-    assert "Problem: Command timed out" in result.stdout
+    assert "[TIMEOUT] slow-command" in result.stdout
+    assert "Problem: Timed out with no output" in result.stdout
+    assert "Verdict: Step 1 timed out" in result.stdout
     assert "Exit code: 124" in result.stdout
     assert len(container.commands) == 1
     assert container.killed
     assert container.removed
+
+
+def test_timeout_while_output_is_changing_suggests_a_larger_timeout(
+    tmp_path, monkeypatch
+) -> None:
+    progress_output = b"Downloading package 25%\rDownloading package 80%\r"
+    container = FakeContainer([_result(124, progress_output, block=True)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "timeout.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "pip install package"),
+            "--yes",
+            "--timeout",
+            "0.02",
+            "--report",
+            str(report_path),
+        ],
+    )
+
+    report = report_path.read_text(encoding="utf-8")
+    assert result.exit_code == 1
+    assert "Problem: Timed out while still working" in result.stdout
+    assert "Try: Rerun with a larger --timeout value" in result.stdout
+    assert "Downloading package 80%" in result.stdout
+    assert "Downloading package 25%" not in result.stdout
+    assert "## Step 1: timeout" in report
+    assert "Verdict: Step 1 timed out" in report
+
+
+def test_total_timeout_is_reported_in_json_and_shown_in_command_header(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer([_result(124, b"still installing", block=True)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "slow-command"),
+            "--yes",
+            "--timeout",
+            "5",
+            "--total-timeout",
+            "0.01",
+            "--format",
+            "json",
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 1
+    assert "per-command timeout: 5s; total timeout: 0.01s" in result.stderr
+    assert payload["steps"][0]["status"] == "timeout"
+    assert payload["verdict"] == "Step 1 timed out"
+    assert "--total-timeout" in payload["steps"][0]["diagnosis"]["fix"]
+
+
+@pytest.mark.parametrize(
+    ("last_output_age", "expected_title"),
+    [
+        (5, "Timed out while still working"),
+        (61, "Timed out with no output"),
+        (None, "Timed out with no output"),
+    ],
+)
+def test_timeout_diagnosis_uses_last_output_age(
+    last_output_age: Optional[float],
+    expected_title: str,
+) -> None:
+    diagnosis = runner._timeout_diagnosis(last_output_age, "command")
+
+    assert diagnosis.title.startswith(expected_title)
+
+
+def test_output_buffer_collapses_progress_and_repeated_lines() -> None:
+    output = runner._OutputBuffer()
+    output.add(
+        "Downloading 10%\rDownloading 80%\rDownloading 100%\n"
+        "Installing package\nInstalling package\n"
+    )
+
+    captured, _ = output.finish()
+
+    assert captured == "Downloading 100%\nInstalling package"
+
+
+def test_live_progress_updates_only_when_enabled(monkeypatch) -> None:
+    messages: list[tuple[str, bool, bool]] = []
+
+    def record_echo(message: str, err: bool, nl: bool) -> None:
+        messages.append((message, err, nl))
+
+    monkeypatch.setattr(runner.typer, "echo", record_echo)
+    disabled_progress = runner._LiveProgress("pip install sample", enabled=False)
+    disabled_progress.update(2.0)
+    disabled_progress.clear()
+    assert messages == []
+
+    enabled_progress = runner._LiveProgress("pip install sample", enabled=True)
+    enabled_progress.update(2.4)
+    enabled_progress.clear()
+    assert messages[0] == ("\rRunning pip install sample (2s)", True, False)
+    assert messages[1][0].startswith("\r")
 
 
 def test_run_prints_no_known_fix_and_output_tail(tmp_path, monkeypatch) -> None:
@@ -535,11 +689,249 @@ def test_repo_clone_and_matching_cd_are_skipped_when_repo_is_provided(
 
     assert result.exit_code == 0
     assert "[SKIPPED (repo already provided)] git clone" in result.stdout
-    assert "[SKIPPED (repo already provided)] cd project" in result.stdout
+    assert "[SKIPPED (already in the repo)] cd project" in result.stdout
     assert len(container.commands) == 1
     assert container.commands[0].startswith("pip install -e .")
     assert "project.git" not in container.commands[0]
     assert container.removed
+
+
+@pytest.mark.parametrize("command", ["cd project", "cd ./project", "cd project/"])
+def test_repo_root_cd_is_skipped_when_repo_is_provided(tmp_path, command) -> None:
+    repo = tmp_path / "project"
+    repo.mkdir()
+
+    step = runner.plan_steps([command], repo=str(repo))[0]
+
+    assert step.status == "SKIPPED (already in the repo)"
+    assert step.command == command
+
+
+def test_repo_url_name_is_used_for_repo_root_cd() -> None:
+    steps = runner.plan_steps(
+        ["git clone https://example.com/project.git", "cd ./project/"],
+        repo="https://example.com/project.git",
+    )
+
+    assert steps[0].status == "SKIPPED (repo already provided)"
+    assert steps[1].status == "SKIPPED (already in the repo)"
+
+
+@pytest.mark.parametrize("command", ["cd ..", "cd ../..", "cd ../../"])
+def test_cd_that_leaves_repo_is_skipped(command: str, tmp_path) -> None:
+    repo = tmp_path / "project"
+    repo.mkdir()
+
+    step = runner.plan_steps([command], repo=str(repo))[0]
+
+    assert step.status == "SKIPPED (outside the repo)"
+
+
+def test_repo_subpath_cd_is_rewritten_and_listed_before_confirmation(
+    tmp_path, monkeypatch
+) -> None:
+    repo = tmp_path / "project"
+    (repo / "frontend").mkdir(parents=True)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "cd project/frontend"),
+            "--repo",
+            str(repo),
+        ],
+        input="n\n",
+    )
+
+    assert result.exit_code == 2
+    assert "1. cd project/frontend [rewritten to: cd frontend]" in result.stdout
+    assert result.stdout.index("rewritten to") < result.stdout.index("Run these commands?")
+
+
+def test_repo_subpath_cd_rewrite_after_clone_and_repo_root_cd_skip(tmp_path) -> None:
+    repo = tmp_path / "project"
+    (repo / "frontend").mkdir(parents=True)
+
+    steps = runner.plan_steps(
+        [
+            "git clone https://example.com/other.git project",
+            "cd project",
+            "cd project/frontend",
+        ],
+        repo=str(repo),
+    )
+
+    assert steps[0].status == "SKIPPED (repo already provided)"
+    assert steps[1].status == "SKIPPED (already in the repo)"
+    assert steps[2].command == "cd frontend"
+    assert steps[2].source_command == "cd project/frontend"
+    assert steps[2].display_label == "rewritten"
+
+
+def test_repo_missing_cd_folder_has_specific_diagnosis(tmp_path, monkeypatch) -> None:
+    repo = tmp_path / "project"
+    repo.mkdir()
+    container = FakeContainer(
+        [_result(1, b"bash: cd: project/frontend: No such file or directory\n")]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "cd project/frontend"),
+            "--repo",
+            str(repo),
+            "--yes",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert container.commands[0].startswith("cd project/frontend")
+    assert (
+        "This README says to cd into project/frontend, but there is no "
+        "project/frontend folder in the repo. The README may assume a "
+        "different folder layout."
+    ) in result.stdout
+
+
+def test_cd_parent_outside_repo_is_skipped_but_parent_inside_repo_runs(
+    tmp_path, monkeypatch
+) -> None:
+    repo = tmp_path / "project"
+    (repo / "frontend").mkdir(parents=True)
+    steps = runner.plan_steps(
+        ["cd ..", "cd project/frontend", "cd .."],
+        repo=str(repo),
+    )
+
+    assert steps[0].status == "SKIPPED (outside the repo)"
+    assert steps[1].command == "cd frontend"
+    assert steps[2].status == "Not run"
+
+    container = FakeContainer([_result(0), _result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "cd project/frontend\ncd .."),
+            "--repo",
+            str(repo),
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0
+    assert [command.splitlines()[0] for command in container.commands] == [
+        "cd frontend",
+        "cd ..",
+    ]
+
+
+def test_shell_prompts_and_echoed_commands_are_removed_from_outputs(
+    tmp_path, monkeypatch
+) -> None:
+    repo = tmp_path / "project"
+    repo.mkdir()
+    noisy_output = b"bash-5.2# echo hello\nhello\nbash-5.2# \n"
+    container = FakeContainer([_result(0, noisy_output)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report = tmp_path / "report.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo hello"),
+            "--repo",
+            str(repo),
+            "--report",
+            str(report),
+            "--yes",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "bash-5.2#" not in result.stdout
+    report_text = report.read_text(encoding="utf-8")
+    assert "bash-5.2#" not in report_text
+    assert "echo hello\nhello" not in report_text
+    assert "hello" in report_text
+
+
+def test_failure_output_printed_in_cli_has_no_shell_prompt_or_echo(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [_result(1, b"bash-5.2# echo fail\nsetup failed\nbash-5.2# \n")]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        ["run", _readme(tmp_path, "echo fail"), "--yes"],
+    )
+
+    assert result.exit_code == 1
+    assert "bash-5.2#" not in result.stdout
+    assert "Last 20 lines of output:\nsetup failed" in result.stdout
+    assert "echo fail\nsetup failed" not in result.stdout
+
+
+def test_json_output_strips_shell_prompts_and_echoed_commands(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [_result(0, b"bash-5.2# echo hello\nhello\nbash-5.2# \n")]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo hello"),
+            "--yes",
+            "--format",
+            "json",
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 0
+    assert payload["steps"][0]["output_tail"] == "hello"
+
+
+def test_json_output_collapses_carriage_return_progress_and_duplicate_lines(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [_result(0, b"Downloading 10%\rDownloading 100%\ninstalled\ninstalled\n")]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "pip install sample"),
+            "--yes",
+            "--format",
+            "json",
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 0
+    assert payload["steps"][0]["output_tail"] == "Downloading 100%\ninstalled"
 
 
 def test_git_clone_runs_in_container_without_repo_and_diagnoses_missing_git(
@@ -721,6 +1113,25 @@ def test_real_docker_compound_failure_preserves_exit_code_and_blocks_later_steps
     assert result.steps[1].status == "Not run (blocked by step 1)"
 
 
+@pytest.mark.docker
+def test_real_docker_named_package_cache_volumes_are_mounted() -> None:
+    try:
+        result = runner.run_commands(
+            [
+                "grep -q ' /root/.cache/pip ' /proc/self/mountinfo && "
+                "grep -q ' /root/.npm ' /proc/self/mountinfo && echo cache-mounted"
+            ],
+            image="python:3.12-slim",
+            cache=True,
+            timeout_seconds=30,
+        )
+    except runner.DockerUnavailableError as exc:
+        pytest.skip(str(exc))
+
+    assert result.steps[0].status == "PASS"
+    assert "cache-mounted" in result.steps[0].output_tail
+
+
 def test_run_copies_local_repo_without_mounting_it(tmp_path, monkeypatch) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -739,6 +1150,77 @@ def test_run_copies_local_repo_without_mounting_it(tmp_path, monkeypatch) -> Non
     assert "volumes" not in client.create_options
     assert container.events == ["create", "start", "mkdir", "copy", "shell"]
     assert container.removed
+
+
+def test_cache_mounts_named_volumes_and_reuses_existing_pip_volume(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer([_result(0)])
+    client = FakeClient(container)
+    client.volumes.items.append(FakeVolume("setup-doctor-pip-cache"))
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        ["run", _readme(tmp_path, "pip install sample && npm install"), "--yes", "--cache"],
+    )
+
+    assert result.exit_code == 0
+    assert client.volumes.created == ["setup-doctor-npm-cache"]
+    assert client.create_options["volumes"] == {
+        "setup-doctor-pip-cache": {
+            "bind": "/root/.cache/pip",
+            "mode": "rw",
+        },
+        "setup-doctor-npm-cache": {
+            "bind": "/root/.npm",
+            "mode": "rw",
+        },
+    }
+    environment = client.create_options["environment"]
+    assert environment["PIP_CACHE_DIR"] == "/root/.cache/pip"
+    assert environment["npm_config_cache"] == "/root/.npm"
+    assert client.create_options["labels"] == {"setup-doctor": "true"}
+
+
+def test_clean_removes_owned_containers_and_cache_volumes(
+    monkeypatch,
+) -> None:
+    runner_container = FakeContainer([])
+    leftover_container = FakeContainer([])
+    client = FakeClient(runner_container)
+    client.leftover_containers.append(leftover_container)
+    pip_volume = FakeVolume("setup-doctor-pip-cache")
+    npm_volume = FakeVolume("setup-doctor-npm-cache")
+    unrelated_volume = FakeVolume("other-cache")
+    client.volumes.items.extend([pip_volume, npm_volume, unrelated_volume])
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(app, ["clean"])
+
+    assert result.exit_code == 0
+    assert "Removed 1 setup-doctor containers and 2 package-cache volumes." in result.stdout
+    assert leftover_container.removed
+    assert pip_volume.removed
+    assert npm_volume.removed
+    assert not unrelated_volume.removed
+    assert client.container_list_options == {
+        "all": True,
+        "filters": {"label": "setup-doctor=true"},
+    }
+    assert client.closed
+
+
+def test_clean_reports_docker_unavailable(monkeypatch) -> None:
+    def unavailable_client():
+        raise runner.DockerUnavailableError("Docker is unavailable.")
+
+    monkeypatch.setattr(runner, "_create_client", unavailable_client)
+
+    result = CliRunner().invoke(app, ["clean"])
+
+    assert result.exit_code == 3
+    assert "Docker is unavailable." in result.stderr
 
 
 def test_repo_copy_failure_shows_details_and_still_removes_container(

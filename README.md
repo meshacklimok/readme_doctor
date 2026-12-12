@@ -88,11 +88,26 @@ skipped unless `--run-servers` is set. When `--repo` is supplied, matching
 `git clone` and following `cd` commands are skipped because the repository is
 already copied to `/work`.
 
+Each command has a 300-second timeout by default. Use `--timeout` to change
+that limit, and `--total-timeout` to cap the total time spent running setup
+commands. When a command times out, setup-doctor distinguishes active output
+from commands that have gone quiet. Progress bars and repeated output are
+collapsed in reports. Interactive terminals show a single elapsed-time line;
+non-interactive runs stay quiet.
+
 Commands such as `git push`, `git commit`, `sudo`, `docker run`, `rm -rf`, and
 `curl | sh` are skipped as unsafe or unrelated to setup. `--allow-unsafe`
 overrides those labels, except `rm -rf /`, which is always skipped.
 Repository copying respects `.gitignore` and always excludes sensitive files,
 caches, media, SQLite databases, and files larger than 5 MB.
+
+Use `--cache` to persist pip and npm download caches in named Docker volumes.
+These caches are not stored in host folders. Remove the caches and any
+leftover setup-doctor containers with:
+
+```sh
+setup-doctor clean
+```
 
 Useful options:
 
@@ -103,6 +118,10 @@ Useful options:
 - `--format json [--output FILE]`: produce machine-readable output.
 - `--run-servers`: run commands normally skipped as long-running.
 - `--allow-unsafe`: run labelled unsafe/non-setup commands, except `rm -rf /`.
+- `--timeout SECONDS`: set the per-command timeout (default: 300 seconds).
+- `--total-timeout SECONDS`: set an optional overall setup-command timeout.
+- `--cache`: persist package downloads in named Docker volumes.
+- `setup-doctor clean`: remove setup-doctor containers and named cache volumes.
 
 ## Exit codes
 

@@ -17,6 +17,7 @@ from setup_doctor.runner import (
     RepositoryError,
     RunResult,
     StepResult,
+    clean_docker_resources,
     plan_steps,
     run_commands,
     write_report,
@@ -36,12 +37,21 @@ def _result_payload(
     run_completed: bool,
     no_commands: bool = False,
 ) -> dict[str, object]:
-    failed = sum(step.status == "FAIL" for step in steps)
+    failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
     if no_commands:
         verdict = _NO_COMMANDS_MESSAGE
+    elif any(step.status == "timeout" for step in steps):
+        timeout_step = next(
+            index
+            for index, step in enumerate(steps, start=1)
+            if step.status == "timeout"
+        )
+        verdict = f"Step {timeout_step} timed out"
     elif failed:
         failed_step = next(
-            index for index, step in enumerate(steps, start=1) if step.status == "FAIL"
+            index
+            for index, step in enumerate(steps, start=1)
+            if step.status == "FAIL"
         )
         verdict = f"Setup breaks at step {failed_step}"
     elif (
@@ -96,7 +106,7 @@ def _exit_code(
         return 3
     if no_commands:
         return 2
-    if any(step.status == "FAIL" for step in steps):
+    if any(step.status in {"FAIL", "timeout"} for step in steps):
         return 1
     if (
         not run_completed
@@ -145,13 +155,22 @@ def _print_summary(
     run_completed: bool = True,
 ) -> None:
     passed = sum(step.status == "PASS" for step in steps)
-    failed = sum(step.status == "FAIL" for step in steps)
+    failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
     skipped = sum(step.status.startswith("SKIPPED") for step in steps)
     typer.echo(f"Summary: {passed} passed, {failed} failed, {skipped} skipped.")
 
-    if failed:
+    if any(step.status == "timeout" for step in steps):
+        timeout_step = next(
+            index
+            for index, step in enumerate(steps, start=1)
+            if step.status == "timeout"
+        )
+        typer.echo(f"Verdict: Step {timeout_step} timed out")
+    elif failed:
         failed_step = next(
-            index for index, step in enumerate(steps, start=1) if step.status == "FAIL"
+            index
+            for index, step in enumerate(steps, start=1)
+            if step.status == "FAIL"
         )
         typer.echo(f"Verdict: Setup breaks at step {failed_step}")
     elif (
@@ -174,6 +193,9 @@ def run(
     output: Optional[Path] = typer.Option(None, "--output"),
     run_servers: bool = typer.Option(False, "--run-servers"),
     allow_unsafe: bool = typer.Option(False, "--allow-unsafe"),
+    timeout: float = typer.Option(300, "--timeout"),
+    total_timeout: Optional[float] = typer.Option(None, "--total-timeout"),
+    cache: bool = typer.Option(False, "--cache"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
     """Run extracted setup commands in a disposable Docker container."""
@@ -182,6 +204,13 @@ def run(
         raise typer.BadParameter("Choose either 'text' or 'json'.", param_hint="--format")
     if output is not None and output_format != "json":
         raise typer.BadParameter("--output requires --format json.", param_hint="--output")
+    if timeout <= 0:
+        raise typer.BadParameter("--timeout must be greater than zero.", param_hint="--timeout")
+    if total_timeout is not None and total_timeout <= 0:
+        raise typer.BadParameter(
+            "--total-timeout must be greater than zero.",
+            param_hint="--total-timeout",
+        )
     if not path.is_file():
         raise typer.BadParameter(f"File does not exist: {path}", param_hint="path")
 
@@ -260,13 +289,24 @@ def run(
         run_servers=run_servers,
         allow_unsafe=allow_unsafe,
     )
-    typer.echo("Commands to run:", err=json_mode)
+    total_timeout_label = (
+        "none" if total_timeout is None else f"{total_timeout:g}s"
+    )
+    typer.echo(
+        f"Commands to run (per-command timeout: {timeout:g}s; "
+        f"total timeout: {total_timeout_label}):",
+        err=json_mode,
+    )
     for index, step in enumerate(steps, start=1):
         skip_note = ""
-        if step.status.startswith("SKIPPED"):
+        command = step.command
+        if step.source_command is not None:
+            command = step.source_command
+            skip_note = f" [rewritten to: {step.command}]"
+        elif step.status.startswith("SKIPPED"):
             reason = step.status[len("SKIPPED (") : -1]
             skip_note = f" [will be skipped: {reason}]"
-        typer.echo(f"{index}. {step.command}{skip_note}", err=json_mode)
+        typer.echo(f"{index}. {command}{skip_note}", err=json_mode)
 
     if not yes and not typer.confirm("Run these commands?", err=json_mode):
         steps = [StepResult(command=command) for command in commands]
@@ -319,6 +359,9 @@ def run(
                     found_outside_section=found_outside_section,
                     step_results=steps,
                     allow_unsafe=allow_unsafe,
+                    timeout_seconds=timeout,
+                    total_timeout=total_timeout,
+                    cache=cache,
                 )
         else:
             run_result = run_commands(
@@ -330,6 +373,9 @@ def run(
                 found_outside_section=found_outside_section,
                 step_results=steps,
                 allow_unsafe=allow_unsafe,
+                timeout_seconds=timeout,
+                total_timeout=total_timeout,
+                cache=cache,
             )
         steps = run_result.steps
     except DockerUnavailableError as exc:
@@ -405,6 +451,24 @@ def run(
     )
     if exit_code:
         raise typer.Exit(code=exit_code)
+
+
+@app.command()
+def clean() -> None:
+    """Remove setup-doctor containers and named package-cache volumes."""
+    try:
+        removed_containers, removed_volumes = clean_docker_resources()
+    except DockerUnavailableError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=3) from exc
+    except DockerExecutionError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"Removed {removed_containers} setup-doctor containers and "
+        f"{removed_volumes} package-cache volumes."
+    )
 
 
 if __name__ == "__main__":
