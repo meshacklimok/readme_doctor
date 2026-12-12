@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "setup-doctor"
+version = "0.1.0"
+description = "Extract installation commands from Markdown READMEs."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "docker>=7.0",
+    "dulwich>=0.21",
+    "markdown-it-py>=3.0",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+setup-doctor = "setup_doctor.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
