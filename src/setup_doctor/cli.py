@@ -10,7 +10,11 @@ from typing import Optional
 import typer
 
 from setup_doctor.extract import extract_commands_with_fallback
-from setup_doctor.image import choose_image
+from setup_doctor.image import (
+    choose_image,
+    needs_node_prerequisite,
+    node_engine_requirement,
+)
 from setup_doctor.runner import (
     DockerExecutionError,
     DockerUnavailableError,
@@ -21,6 +25,8 @@ from setup_doctor.runner import (
     clean_docker_resources,
     _mask_secrets,
     _readme_improvements,
+    _probe_env_example,
+    _verdict,
     plan_steps,
     run_commands,
     write_report,
@@ -100,46 +106,37 @@ def _result_payload(
     no_commands: bool = False,
     environment_names: Optional[list[str]] = None,
     secrets: Optional[list[str]] = None,
+    probed_variables: Optional[list[str]] = None,
+    node_version_warning: Optional[str] = None,
+    node_engine: Optional[str] = None,
 ) -> dict[str, object]:
     secrets = secrets or []
+    probed_variables = probed_variables or []
     failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
     if no_commands:
         verdict = _NO_COMMANDS_MESSAGE
-    elif any(step.status == "timeout" for step in steps):
-        timeout_step = next(
-            index
-            for index, step in enumerate(steps, start=1)
-            if step.status == "timeout"
-        )
-        verdict = f"Step {timeout_step} timed out"
-    elif failed:
-        failed_step = next(
-            index
-            for index, step in enumerate(steps, start=1)
-            if step.status == "FAIL"
-        )
-        verdict = f"Setup breaks at step {failed_step}"
-    elif (
-        not run_completed
-        or found_outside_section
-        or not steps
-        or any(step.status.startswith("Not run") for step in steps)
-    ):
-        verdict = "Run did not complete. No verdict."
     else:
-        verdict = "A newcomer could follow this README"
+        verdict = _verdict(steps, found_outside_section, run_completed)
+
+    def display_status(step: StepResult) -> str:
+        labels = []
+        if step.ran_despite_failure:
+            labels.append("ran despite earlier failure")
+        if step.passed_with_placeholders:
+            labels.append("passed with placeholders")
+        suffix = f" ({'; '.join(labels)})" if labels else ""
+        return f"{step.status}{suffix}"
 
     return {
         "image": image,
         "environment_variables": environment_names or [],
+        "probed_environment_variables": probed_variables,
+        "probe_env_example": _probe_env_example(probed_variables),
+        "node_version_warning": node_version_warning,
         "steps": [
             {
                 "command": _mask_secrets(step.command, secrets),
-                "status": (
-                    f"{step.status} (ran despite earlier failure)"
-                    if step.ran_despite_failure
-                    else step.status
-                ),
+                "status": display_status(step),
                 "duration": step.elapsed,
                 "exit_code": step.exit_code,
                 "output_tail": _mask_secrets(
@@ -147,6 +144,9 @@ def _result_payload(
                     secrets,
                 ),
                 "ran_despite_failure": step.ran_despite_failure,
+                "is_prerequisite": step.is_prerequisite,
+                "passed_with_placeholders": step.passed_with_placeholders,
+                "probed_variables": step.probed_variables,
                 "diagnosis": (
                     {
                         "title": step.diagnosis.title,
@@ -162,11 +162,15 @@ def _result_payload(
         "summary": {
             "passed": sum(step.status == "PASS" for step in steps),
             "failed": failed,
+            "environment": sum(step.status == "environment" for step in steps),
             "skipped": sum(step.status.startswith("SKIPPED") for step in steps),
             "not_run": sum(step.status.startswith("Not run") for step in steps),
         },
         "verdict": verdict,
-        "what_to_fix_in_readme": _readme_improvements(steps),
+        "what_to_fix_in_readme": _readme_improvements(
+            steps,
+            node_engine=node_engine,
+        ),
     }
 
 
@@ -184,6 +188,8 @@ def _exit_code(
     if any(step.status in {"FAIL", "timeout"} for step in steps):
         return 1
     if (
+        any(step.status == "environment" for step in steps)
+        or
         not run_completed
         or found_outside_section
         or not steps
@@ -228,35 +234,21 @@ def _print_summary(
     steps: list[StepResult],
     found_outside_section: bool = False,
     run_completed: bool = True,
+    node_version_warning: Optional[str] = None,
+    node_engine: Optional[str] = None,
 ) -> None:
     passed = sum(step.status == "PASS" for step in steps)
     failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
+    environment = sum(step.status == "environment" for step in steps)
     skipped = sum(step.status.startswith("SKIPPED") for step in steps)
-    typer.echo(f"Summary: {passed} passed, {failed} failed, {skipped} skipped.")
-
-    if any(step.status == "timeout" for step in steps):
-        timeout_step = next(
-            index
-            for index, step in enumerate(steps, start=1)
-            if step.status == "timeout"
-        )
-        typer.echo(f"Verdict: Step {timeout_step} timed out")
-    elif failed:
-        failed_step = next(
-            index
-            for index, step in enumerate(steps, start=1)
-            if step.status == "FAIL"
-        )
-        typer.echo(f"Verdict: Setup breaks at step {failed_step}")
-    elif (
-        not run_completed
-        or found_outside_section
-        or any(step.status.startswith("Not run") for step in steps)
-    ):
-        typer.echo("Verdict: Run did not complete. No verdict.")
-    else:
-        typer.echo("Verdict: A newcomer could follow this README")
-    improvements = _readme_improvements(steps)
+    typer.echo(
+        f"Summary: {passed} passed, {failed} failed, {environment} environment, "
+        f"{skipped} skipped."
+    )
+    if node_version_warning is not None:
+        typer.echo(f"Runtime warning: {node_version_warning}")
+    typer.echo(f"Verdict: {_verdict(steps, found_outside_section, run_completed)}")
+    improvements = _readme_improvements(steps, node_engine=node_engine)
     if improvements:
         typer.echo("What to fix in your README:")
         for improvement in improvements:
@@ -279,6 +271,8 @@ def run(
     env: Optional[list[str]] = typer.Option(None, "--env"),
     env_file: Optional[Path] = typer.Option(None, "--env-file"),
     keep_going: bool = typer.Option(False, "--keep-going"),
+    probe_env: bool = typer.Option(False, "--probe-env"),
+    no_prereqs: bool = typer.Option(False, "--no-prereqs"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
     """Run extracted setup commands in a disposable Docker container."""
@@ -313,6 +307,10 @@ def run(
             image, image_reason = choose_image(project_root)
         else:
             image_reason = "using the explicitly requested --image value."
+        node_engine = node_engine_requirement(project_root)
+        add_node_prerequisite = (
+            not no_prereqs and needs_node_prerequisite(project_root, image)
+        )
     except OSError as exc:
         typer.echo(f"Could not inspect project runtime metadata: {exc}", err=True)
         raise typer.Exit(code=2) from exc
@@ -379,6 +377,17 @@ def run(
         run_servers=run_servers,
         allow_unsafe=allow_unsafe,
     )
+    if add_node_prerequisite:
+        steps.insert(
+            0,
+            StepResult(
+                command=(
+                    "apt-get update && apt-get install -y "
+                    "--no-install-recommends nodejs npm"
+                ),
+                is_prerequisite=True,
+            ),
+        )
     total_timeout_label = (
         "none" if total_timeout is None else f"{total_timeout:g}s"
     )
@@ -403,13 +412,14 @@ def run(
             reason = step.status[len("SKIPPED (") : -1]
             skip_note = f" [will be skipped: {reason}]"
         typer.echo(
-            f"{index}. {_mask_secrets(command, secrets)}"
+            f"{index}. "
+            f"{'[setup-doctor prerequisite] ' if step.is_prerequisite else ''}"
+            f"{_mask_secrets(command, secrets)}"
             f"{_mask_secrets(skip_note, secrets)}",
             err=json_mode,
         )
 
     if not yes and not typer.confirm("Run these commands?", err=json_mode):
-        steps = [StepResult(command=command) for command in commands]
         if report is not None:
             try:
                 write_report(
@@ -420,6 +430,7 @@ def run(
                     image=image,
                     environment_names=environment_names,
                     secrets=secrets,
+                    node_engine=node_engine,
                 )
             except OSError as exc:
                 typer.echo(
@@ -436,6 +447,7 @@ def run(
                         run_completed=False,
                         environment_names=environment_names,
                         secrets=secrets,
+                        node_engine=node_engine,
                     ),
                     output,
                 )
@@ -472,6 +484,8 @@ def run(
                     environment=environment,
                     keep_going=keep_going,
                     env_file_path=env_file,
+                    probe_env=probe_env,
+                    node_engine=node_engine,
                 )
         else:
             run_result = run_commands(
@@ -489,6 +503,8 @@ def run(
                 environment=environment,
                 keep_going=keep_going,
                 env_file_path=env_file,
+                probe_env=probe_env,
+                node_engine=node_engine,
             )
         steps = run_result.steps
     except DockerUnavailableError as exc:
@@ -512,6 +528,7 @@ def run(
                     image=image,
                     environment_names=environment_names,
                     secrets=secrets,
+                    node_engine=node_engine,
                 )
             except OSError as report_error:
                 error_message += (
@@ -534,6 +551,9 @@ def run(
             run_completed=run_result.completed,
             environment_names=environment_names,
             secrets=secrets,
+            probed_variables=run_result.probed_variables,
+            node_version_warning=run_result.node_version_warning,
+            node_engine=node_engine,
         )
         exit_code = _exit_code(
             steps,
@@ -565,6 +585,8 @@ def run(
         steps,
         found_outside_section=found_outside_section,
         run_completed=run_result.completed,
+        node_version_warning=run_result.node_version_warning,
+        node_engine=node_engine,
     )
     exit_code = _exit_code(
         steps,

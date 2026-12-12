@@ -1,6 +1,10 @@
 import json
 
-from setup_doctor.image import choose_image
+from setup_doctor.image import (
+    choose_image,
+    needs_node_prerequisite,
+    node_engine_requirement,
+)
 
 
 def test_uses_python_version_file_before_other_metadata(tmp_path) -> None:
@@ -71,6 +75,34 @@ def test_python_files_prevent_node_image_selection(tmp_path) -> None:
 
     assert image == "python:3.12-slim"
     assert "default image" in reason
+
+
+def test_mixed_project_needs_node_prerequisite_when_python_image_selected(
+    tmp_path,
+) -> None:
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "manage.py").write_text("", encoding="utf-8")
+
+    image, _ = choose_image(tmp_path)
+
+    assert image == "python:3.12-slim"
+    assert needs_node_prerequisite(tmp_path, image)
+
+
+def test_node_prerequisite_is_not_needed_without_mixed_project(tmp_path) -> None:
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+
+    assert not needs_node_prerequisite(tmp_path, "node:20-slim")
+    assert not needs_node_prerequisite(tmp_path, "python:3.12-slim")
+
+
+def test_reads_node_engine_requirement(tmp_path) -> None:
+    (tmp_path / "package.json").write_text(
+        json.dumps({"engines": {"node": ">=20"}}),
+        encoding="utf-8",
+    )
+
+    assert node_engine_requirement(tmp_path) == ">=20"
 
 
 def test_uses_default_python_image_without_runtime_metadata(tmp_path) -> None:

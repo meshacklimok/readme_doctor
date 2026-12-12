@@ -109,12 +109,20 @@ setup-doctor run README.md --repo . \
   --env SECRET_KEY=testing-only --env-file .env.example
 ```
 
-Environment files are read only when named; setup-doctor never reads `.env`
+Environment files are read only when
+ named; setup-doctor never reads `.env`
 automatically, forwards host environment variables, or copies `.env` files into
 the container. An explicit `--env` value overrides the same key from
 `--env-file`. Only variable names are shown in the command list and reports;
 values are masked in console output, reports, and JSON. Use disposable testing
 values rather than production credentials.
+
+If a command fails because a required variable is missing, `--probe-env` can
+retry that step with the fixed placeholder `setup-doctor-placeholder`. It
+discovers up to 15 new variables, then prints their names and a generated
+`.env.example` block with empty values. A warning marks steps that passed only
+with placeholders; this does not verify that real credentials or values work.
+Probe values are never shown in output or reports.
 
 Use `--keep-going` to attempt later commands after a failure when they are
 independent. Commands in the same working directory are treated as dependent,
@@ -125,6 +133,13 @@ stops after the first failure.
 
 After a failure, setup-doctor prints a rule-based **What to fix in your
 README** list. Suggestions are informational only and are never run.
+
+For a mixed Python and Node project, setup-doctor offers a labelled prerequisite
+step to install Node.js and npm from the distribution packages when the selected
+image does not include Node. The step appears before the README commands and is
+run only after confirming the plan; use `--no-prereqs` to omit it. If
+`package.json` declares a newer Node version than the container provides, the
+report includes a runtime warning.
 
 Use `--cache` to persist pip and npm download caches in named Docker volumes.
 These caches are not stored in host folders. Remove the caches and any
@@ -148,16 +163,22 @@ Useful options:
 - `--cache`: persist package downloads in named Docker volumes.
 - `--env KEY=VALUE`: explicitly pass an environment variable (repeatable).
 - `--env-file PATH`: explicitly read variables from a file of `KEY=VALUE` lines.
+- `--probe-env`: retry missing-variable failures with bounded placeholders.
 - `--keep-going`: run later steps that are independent of a failure.
+- `--no-prereqs`: omit the optional Node.js/npm prerequisite step.
 - `setup-doctor clean`: remove setup-doctor containers and named cache volumes.
+
+Run verdicts are `README steps passed`, `README breaks at step N`, or
+`Setup incomplete: environment or prerequisite problem`. Missing runtimes such
+as Node.js are reported as environment problems, not README failures.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | `0` | All tested steps passed. |
-| `1` | A setup step failed. |
-| `2` | No setup commands were found or the run did not complete. |
+| `1` | A README setup step failed. |
+| `2` | No setup commands were found, or setup is incomplete because of an environment or prerequisite problem. |
 | `3` | Docker is unavailable. |
 
 ## Development

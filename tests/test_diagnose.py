@@ -115,7 +115,13 @@ def test_returns_none_for_unknown_error() -> None:
             "Set the SECRET_KEY environment variable.",
             "SECRET_KEY",
         ),
+        (
+            "RuntimeError: INTASEND_WEBHOOK_SECRET must be set via "
+            "environment variable in production.",
+            "INTASEND_WEBHOOK_SECRET",
+        ),
         ("KeyError: 'DATABASE_URL'", "DATABASE_URL"),
+        ("KeyError: 'X'", "X"),
         ("RuntimeError: FLASK_SECRET is not set", "FLASK_SECRET"),
         (
             "Error: API_TOKEN environment variable must be set",
@@ -133,4 +139,48 @@ def test_names_missing_environment_variable(output: str, variable: str) -> None:
         f"Pass it with --env {variable}=<value> for testing, and add it "
         "to the README (and an .env.example)."
     ) == result.fix
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "KeyError: 'secret_key'",
+        "RuntimeError: variable in is missing via environment variable.",
+    ],
+)
+def test_missing_environment_without_valid_uppercase_name_stays_generic(
+    output: str,
+) -> None:
+    result = diagnose("flask run", 1, output)
+
+    assert result is not None
+    assert result.title == "Required environment variable is missing"
+    assert "secret_key" not in result.title
+
+
+@pytest.mark.parametrize(
+    ("output", "runtime"),
+    [
+        ("bash: npm: command not found", "Node.js"),
+        ("sh: 1: node: not found", "Node.js"),
+        ("yarn: No such file or directory", "Node.js"),
+        ("pnpm: command not found", "Node.js"),
+        ("go: command not found", "Go"),
+        ("cargo: command not found", "Rust"),
+        ("java: command not found", "Java"),
+        ("mvn: No such file or directory", "Maven"),
+        ("php: command not found", "PHP"),
+        ("composer: command not found", "Composer"),
+        ("ruby: command not found", "Ruby"),
+        ("gem: command not found", "RubyGems"),
+    ],
+)
+def test_missing_runtime_is_diagnosed_as_container_environment(
+    output: str, runtime: str
+) -> None:
+    result = diagnose("install frontend dependencies", 127, output)
+
+    assert result is not None
+    assert result.title == f"The container image does not include {runtime}"
+    assert runtime in result.fix
 

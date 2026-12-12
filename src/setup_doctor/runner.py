@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -26,7 +26,11 @@ from dulwich import errors as dulwich_errors
 from dulwich import porcelain
 from pathspec import PathSpec
 
-from setup_doctor.diagnose import Diagnosis, diagnose
+from setup_doctor.diagnose import (
+    Diagnosis,
+    diagnose,
+    missing_environment_variable,
+)
 
 
 _COMMAND_TIMEOUT_SECONDS = 300
@@ -37,6 +41,11 @@ _CACHE_VOLUMES = {
     "setup-doctor-npm-cache": "/root/.npm",
 }
 _SETUP_DOCTOR_LABEL = "setup-doctor"
+_ENV_PROBE_PLACEHOLDER = "setup-doctor-placeholder"
+_MAX_ENV_PROBES = 15
+_NODE_PREREQUISITE_COMMAND = (
+    "apt-get update && apt-get install -y --no-install-recommends nodejs npm"
+)
 _LONG_RUNNING_PATTERNS = (
     re.compile(r"\brunserver\b", re.IGNORECASE),
     re.compile(r"\bflask\s+run\b", re.IGNORECASE),
@@ -92,12 +101,17 @@ class StepResult:
     source_command: Optional[str] = None
     display_label: Optional[str] = None
     ran_despite_failure: bool = False
+    is_prerequisite: bool = False
+    passed_with_placeholders: bool = False
+    probed_variables: list[str] = field(default_factory=list)
 
 
 @dataclass
 class RunResult:
     steps: list[StepResult]
     completed: bool
+    probed_variables: list[str] = field(default_factory=list)
+    node_version_warning: Optional[str] = None
 
 
 def is_long_running_command(command: str) -> bool:
@@ -243,6 +257,10 @@ def _clean_shell_output(output: str, command: str) -> str:
         + activated_environment
         + r"(?:(?:[\w.-]+(?:@[\w.-]+)?(?::[^\s]*)?)[#$>]|[$>])\s*"
     )
+    bash_prompt_tail = re.compile(
+        r"(?:\s*(?:\([^()\r\n]*(?:\([^()\r\n]*\)[^()\r\n]*)?\)\s*)*)"
+        r"bash-5\.2#\s*$"
+    )
     command_lines = {
         line.strip()
         for line in command.replace("\\\r\n", " ").replace("\\\n", " ").splitlines()
@@ -253,7 +271,7 @@ def _clean_shell_output(output: str, command: str) -> str:
     previous_line: Optional[str] = None
     for physical_line in output.replace("\r\n", "\n").split("\n"):
         line = physical_line.split("\r")[-1]
-        cleaned = prompt.sub("", line, count=1).rstrip()
+        cleaned = bash_prompt_tail.sub("", prompt.sub("", line, count=1)).rstrip()
         normalized = cleaned.strip()
         if not normalized or normalized in command_lines:
             continue
@@ -268,6 +286,13 @@ def _mask_secrets(text: str, secrets: list[str]) -> str:
     for secret in sorted((value for value in secrets if value), key=len, reverse=True):
         text = text.replace(secret, "***")
     return text
+
+
+def _sanitize_output(text: str, secrets: list[str]) -> str:
+    return _mask_secrets(text, secrets).replace(
+        _ENV_PROBE_PLACEHOLDER,
+        "[placeholder]",
+    )
 
 
 def _directory_after_cd(current_directory: str, command: str) -> Optional[str]:
@@ -953,20 +978,28 @@ def _report_failure(
     last_output_age: Optional[float] = None,
     secrets: Optional[list[str]] = None,
     ran_despite_failure: bool = False,
+    environment_failure: bool = False,
+    is_prerequisite: bool = False,
 ) -> Optional[Diagnosis]:
     secrets = secrets or []
     display_command = _mask_secrets(command, secrets)
-    label = " (ran despite earlier failure)" if ran_despite_failure else ""
-    if timed_out:
+    labels = []
+    if ran_despite_failure:
+        labels.append("ran despite earlier failure")
+    label = f" ({'; '.join(labels)})" if labels else ""
+    prefix = " [setup-doctor prerequisite]" if is_prerequisite else ""
+    if environment_failure:
+        typer.echo(f"[ENVIRONMENT]{prefix} {display_command}{label} ({elapsed:.2f}s)")
+    elif timed_out:
         typer.echo(
-            f"[TIMEOUT] {display_command}{label} ({elapsed:.2f}s) - "
+            f"[TIMEOUT]{prefix} {display_command}{label} ({elapsed:.2f}s) - "
             f"timed out after {timeout_seconds:g} seconds."
         )
     else:
-        typer.echo(f"[FAIL] {display_command}{label} ({elapsed:.2f}s)")
+        typer.echo(f"[FAIL]{prefix} {display_command}{label} ({elapsed:.2f}s)")
 
     typer.echo(f"Exit code: {exit_code if exit_code is not None else 'unknown'}")
-    cleaned_output = _mask_secrets(
+    cleaned_output = _sanitize_output(
         _clean_shell_output(_output_text(output), command),
         secrets,
     )
@@ -1040,46 +1073,146 @@ def _code_block(text: str) -> list[str]:
     return [f"{fence}text", text, fence]
 
 
-def _readme_improvements(steps: list[StepResult]) -> list[str]:
+def _readme_improvements(
+    steps: list[StepResult],
+    node_engine: Optional[str] = None,
+) -> list[str]:
     improvements: list[str] = []
+    variables: list[str] = []
     for step in steps:
-        if step.status not in {"FAIL", "timeout"} or step.diagnosis is None:
+        variables.extend(
+            name for name in step.probed_variables if name not in variables
+        )
+        if step.status not in {"FAIL", "timeout", "environment"}:
+            continue
+        if step.diagnosis is None:
+            if step.is_prerequisite:
+                suggestion = (
+                    "Document the Node.js and npm prerequisite for the mixed project."
+                )
+                if suggestion not in improvements:
+                    improvements.append(suggestion)
             continue
         title = step.diagnosis.title
-        variable_match = re.fullmatch(
-            r"Required environment variable ([A-Z_][A-Z0-9_]*) is missing",
-            title,
-        )
+        variable_match = re.fullmatch(r"Required environment variable (\S+) is missing", title)
         if variable_match is not None:
-            suggestion = (
-                f"Mention that {variable_match.group(1)} is required and provide "
-                "a .env.example."
+            if variable_match.group(1) not in variables:
+                variables.append(variable_match.group(1))
+            continue
+        if title.startswith("The container image does not include "):
+            runtime = title.removeprefix("The container image does not include ")
+            node_version = (
+                f" {node_engine}" if runtime == "Node.js" and node_engine else ""
             )
+            suggestion = f"State that {runtime}{node_version} is required."
+        elif title == "README folder path does not exist":
+            suggestion = "The README refers to a folder that isn't in the repo."
         elif title == "A Python dependency is missing":
             suggestion = (
                 "List the missing Python dependency and the command that installs it."
             )
         elif title == "Python build tools are missing":
-            suggestion = "Document the required compiler and Python development headers."
+            suggestion = (
+                "List the system package to install "
+                "(e.g. build-essential and python3-dev)."
+            )
+        elif title == "PostgreSQL development files are missing":
+            suggestion = "List the system package to install (e.g. libpq-dev)."
         elif title == "Database connection failed":
             suggestion = "Document how to start and configure the required database."
         elif title.startswith("Timed out"):
             suggestion = "Set expectations for setup duration and note any required inputs."
         elif title == "No compatible package version was found":
             suggestion = "Check that the README names a package version supported by this Python version."
+        elif step.is_prerequisite:
+            suggestion = "Document the Node.js and npm prerequisite for the mixed project."
         else:
-            suggestion = (
-                "Clarify the prerequisites and expected result for the failing command."
-            )
+            continue
         if suggestion not in improvements:
             improvements.append(suggestion)
-    if not improvements and any(
-        step.status in {"FAIL", "timeout"} for step in steps
-    ):
-        improvements.append(
-            "Clarify the prerequisites and expected result for the failing command."
+    if variables:
+        improvements.insert(
+            0,
+            "Document these variables and add an .env.example: "
+            + ", ".join(variables),
         )
     return improvements
+
+
+def _probe_env_example(variables: list[str]) -> str:
+    if not variables:
+        return ""
+    lines = [
+        "# Placeholders were used during probing; replace them with real values.",
+        *(f"{name}=" for name in variables),
+    ]
+    return "\n".join(lines)
+
+
+def _node_version_warning(
+    required: Optional[str],
+    installed: Optional[str],
+) -> Optional[str]:
+    if required is None or installed is None:
+        return None
+    required_match = re.search(r"\d+(?:\.\d+){0,2}", required)
+    installed_match = re.search(r"\d+(?:\.\d+){0,2}", installed)
+    if required_match is None or installed_match is None:
+        return None
+
+    def version_tuple(value: str) -> tuple[int, int, int]:
+        parts = [int(part) for part in value.split(".")]
+        parts.extend([0, 0])
+        return parts[0], parts[1], parts[2]
+
+    if version_tuple(installed_match.group()) >= version_tuple(required_match.group()):
+        return None
+    return (
+        f"package.json requests Node.js {required}, but the container has "
+        f"Node.js {installed}."
+    )
+
+
+def _verdict(
+    steps: list[StepResult],
+    found_outside_section: bool,
+    run_completed: bool,
+) -> str:
+    readme_step_number = 0
+    for step in steps:
+        if step.is_prerequisite:
+            continue
+        readme_step_number += 1
+        if step.status in {"FAIL", "timeout"}:
+            return f"README breaks at step {readme_step_number}"
+    if (
+        any(step.status == "environment" for step in steps)
+        or not run_completed
+        or found_outside_section
+        or not steps
+        or any(step.status.startswith("Not run") for step in steps)
+    ):
+        return "Setup incomplete: environment or prerequisite problem"
+    return "README steps passed"
+
+
+def _readme_failure_number(steps: list[StepResult], step_index: int) -> int:
+    return sum(not step.is_prerequisite for step in steps[:step_index]) + 1
+
+
+def _container_node_version(
+    container: docker.models.containers.Container,
+) -> Optional[str]:
+    try:
+        result = container.exec_run(["node", "--version"], workdir="/work")
+    except docker.errors.DockerException as exc:
+        raise DockerExecutionError(
+            f"Could not inspect the installed Node.js version: {exc}"
+        ) from exc
+    if result.exit_code != 0:
+        return None
+    match = re.search(r"\bv?\d+(?:\.\d+){1,2}\b", _output_text(result.output))
+    return match.group().lstrip("v") if match is not None else None
 
 
 def write_report(
@@ -1090,8 +1223,12 @@ def write_report(
     image: str = "unknown",
     environment_names: Optional[list[str]] = None,
     secrets: Optional[list[str]] = None,
+    probed_variables: Optional[list[str]] = None,
+    node_version_warning: Optional[str] = None,
+    node_engine: Optional[str] = None,
 ) -> None:
     secrets = secrets or []
+    probed_variables = probed_variables or []
     report_lines = [
         "# setup-doctor run report",
         "",
@@ -1100,6 +1237,8 @@ def write_report(
         f"- setup-doctor version: {version('setup-doctor')}",
         "",
     ]
+    if node_version_warning is not None:
+        report_lines.extend([f"- Runtime warning: {node_version_warning}", ""])
     if environment_names:
         report_lines.extend(
             [
@@ -1116,12 +1255,17 @@ def write_report(
             ]
         )
     for index, step in enumerate(steps, start=1):
-        despite_failure = (
-            " (ran despite earlier failure)" if step.ran_despite_failure else ""
-        )
+        labels = []
+        if step.is_prerequisite:
+            labels.append("[setup-doctor prerequisite]")
+        if step.ran_despite_failure:
+            labels.append("ran despite earlier failure")
+        if step.passed_with_placeholders:
+            labels.append("passed with placeholders")
+        label = f" ({'; '.join(labels)})" if labels else ""
         report_lines.extend(
             [
-                f"## Step {index}: {step.status}{despite_failure}",
+                f"## Step {index}: {step.status}{label}",
                 "",
                 "**Command:**",
                 "",
@@ -1131,7 +1275,7 @@ def write_report(
                 "",
             ]
         )
-        if step.status in {"FAIL", "timeout"}:
+        if step.status in {"FAIL", "timeout", "environment"}:
             report_lines.extend(
                 [
                     f"- Exit code: {step.exit_code if step.exit_code is not None else 'unknown'}",
@@ -1147,7 +1291,7 @@ def write_report(
                     "",
                 ]
             )
-        elif step.status in {"FAIL", "timeout"}:
+        elif step.status in {"FAIL", "timeout", "environment"}:
             report_lines.extend(["No known fix yet.", ""])
         output_tail = _mask_secrets(
             "\n".join(step.output_tail.splitlines()[-15:]),
@@ -1164,6 +1308,7 @@ def write_report(
 
     passed = sum(step.status == "PASS" for step in steps)
     failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
+    environment = sum(step.status == "environment" for step in steps)
     skipped = sum(step.status.startswith("SKIPPED") for step in steps)
     report_lines.extend(
         [
@@ -1171,43 +1316,38 @@ def write_report(
             "",
             f"- Passed: {passed}",
             f"- Failed: {failed}",
+            f"- Environment/prerequisite issues: {environment}",
             f"- Skipped: {skipped}",
             "",
         ]
     )
-    timed_out = next(
-        (
-            index
-            for index, step in enumerate(steps, start=1)
-            if step.status == "timeout"
-        ),
-        None,
+    report_lines.append(
+        f"Verdict: {_verdict(steps, found_outside_section, run_completed)}"
     )
-    if timed_out is not None:
-        report_lines.append(f"Verdict: Step {timed_out} timed out")
-    elif failed:
-        failed_step = next(
-            index
-            for index, step in enumerate(steps, start=1)
-            if step.status == "FAIL"
-        )
-        report_lines.append(f"Verdict: Setup breaks at step {failed_step}")
-    elif (
-        not run_completed
-        or found_outside_section
-        or not steps
-        or any(step.status.startswith("Not run") for step in steps)
-    ):
-        report_lines.append(
-            "Verdict: Run did not complete. No verdict."
-        )
-    else:
-        report_lines.append("Verdict: A newcomer could follow this README")
 
-    improvements = _readme_improvements(steps)
+    improvements = _readme_improvements(steps, node_engine=node_engine)
     if improvements:
         report_lines.extend(["", "## What to fix in your README", ""])
         report_lines.extend(f"- {item}" for item in improvements)
+
+    if probed_variables:
+        report_lines.extend(
+            [
+                "",
+                "## Environment variable probe",
+                "",
+                "Warning: Probe values are placeholders. Steps marked "
+                "`PASS (with placeholders)` are not verified with real values.",
+                "",
+                f"Variables this project needs: {', '.join(probed_variables)}",
+                "",
+                "**Generated `.env.example`:**",
+                "",
+                "```dotenv",
+                _probe_env_example(probed_variables),
+                "```",
+            ]
+        )
 
     report_path.write_text("\n".join(report_lines), encoding="utf-8")
 
@@ -1227,6 +1367,8 @@ def run_commands(
     environment: Optional[dict[str, str]] = None,
     keep_going: bool = False,
     env_file_path: Optional[Path] = None,
+    probe_env: bool = False,
+    node_engine: Optional[str] = None,
 ) -> RunResult:
     """Run commands sequentially in one resource-limited container."""
     planned_steps = plan_steps(
@@ -1240,9 +1382,10 @@ def run_commands(
     secrets = list(environment.values())
     environment_names = list(environment)
     if step_results is not None:
-        if len(step_results) != len(planned_steps):
+        readme_steps = [step for step in step_results if not step.is_prerequisite]
+        if len(readme_steps) != len(planned_steps):
             raise ValueError("step_results must match the commands list.")
-        for step, planned_step in zip(step_results, planned_steps):
+        for step, planned_step in zip(readme_steps, planned_steps):
             step.command = planned_step.command
             step.source_command = planned_step.source_command
             step.display_label = planned_step.display_label
@@ -1268,6 +1411,7 @@ def run_commands(
                 image=image,
                 environment_names=environment_names,
                 secrets=secrets,
+                node_engine=node_engine,
             )
         return RunResult(steps=steps, completed=True)
 
@@ -1371,6 +1515,16 @@ def run_commands(
         current_directory = "."
         current_python_environment = "default"
         failed_contexts: list[tuple[str, str, bool, int]] = []
+        probed_variables: list[str] = []
+        active_placeholders: set[str] = set()
+        probe_attempts = 0
+        installed_node_version = (
+            _container_node_version(container) if node_engine is not None else None
+        )
+        node_version_warning = _node_version_warning(
+            node_engine,
+            installed_node_version,
+        )
         for index, step in enumerate(steps):
             if step.status != "Not run":
                 continue
@@ -1420,53 +1574,158 @@ def run_commands(
                     current_python_environment,
                 )
             started_at = time.monotonic()
-            effective_timeout = timeout_seconds
-            timeout_kind = "command"
             result: Optional[_CommandResult] = None
-            if total_timeout is not None:
-                remaining_total = total_timeout - (
-                    started_at - command_run_started_at
+            diagnosis: Optional[Diagnosis] = None
+            while True:
+                effective_timeout = timeout_seconds
+                timeout_kind = "command"
+                if total_timeout is not None:
+                    remaining_total = total_timeout - (
+                        time.monotonic() - command_run_started_at
+                    )
+                    if remaining_total <= 0:
+                        result = _CommandResult(
+                            exit_code=124,
+                            output="",
+                            timed_out=True,
+                            timeout_kind="total",
+                        )
+                        effective_timeout = total_timeout
+                        timeout_kind = "total"
+                    elif remaining_total <= timeout_seconds:
+                        effective_timeout = remaining_total
+                        timeout_kind = "total"
+
+                progress = _LiveProgress(_mask_secrets(step.command, secrets))
+                try:
+                    if result is None or result.exit_code == 0:
+                        result = shell.run(
+                            step.command,
+                            timeout_seconds=effective_timeout,
+                            timeout_kind=timeout_kind,
+                            progress_callback=progress.update,
+                        )
+                except (
+                    docker.errors.DockerException,
+                    requests.exceptions.RequestException,
+                ) as exc:
+                    raise DockerExecutionError(
+                        f"Could not execute command in Docker: {exc}"
+                    ) from exc
+                finally:
+                    progress.clear()
+
+                result.output = _sanitize_output(result.output, secrets)
+                result.diagnostic_output = _sanitize_output(
+                    result.diagnostic_output,
+                    secrets,
                 )
-                if remaining_total <= 0:
-                    result = _CommandResult(
-                        exit_code=124,
-                        output="",
-                        timed_out=True,
-                        timeout_kind="total",
-                    )
-                    effective_timeout = total_timeout
-                    timeout_kind = "total"
-                elif remaining_total <= timeout_seconds:
-                    effective_timeout = remaining_total
-                    timeout_kind = "total"
+                step.elapsed = time.monotonic() - started_at
+                if result.exit_code == 0:
+                    diagnosis = None
+                    break
 
-            progress = _LiveProgress(_mask_secrets(step.command, secrets))
-            try:
-                if result is None:
-                    result = shell.run(
+                cd_diagnosis = (
+                    _missing_repo_cd_diagnosis(
                         step.command,
-                        timeout_seconds=effective_timeout,
-                        timeout_kind=timeout_kind,
-                        progress_callback=progress.update,
+                        repo,
+                        result.output,
                     )
-            except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
-                raise DockerExecutionError(
-                    f"Could not execute command in Docker: {exc}"
-                ) from exc
-            finally:
-                progress.clear()
+                    if repo is not None
+                    else None
+                )
+                if result.timed_out:
+                    diagnosis = _timeout_diagnosis(
+                        result.last_output_age,
+                        result.timeout_kind,
+                    )
+                elif cd_diagnosis is not None:
+                    diagnosis = cd_diagnosis
+                elif result.exit_code is not None:
+                    diagnosis = diagnose(
+                        step.command,
+                        result.exit_code,
+                        result.diagnostic_output or result.output,
+                    )
 
-            elapsed = time.monotonic() - started_at
-            result.output = _mask_secrets(result.output, secrets)
-            result.diagnostic_output = _mask_secrets(
-                result.diagnostic_output,
-                secrets,
-            )
-            step.elapsed = elapsed
+                variable = missing_environment_variable(
+                    result.diagnostic_output or result.output
+                )
+                if (
+                    not probe_env
+                    or diagnosis is None
+                    or not diagnosis.title.startswith(
+                        "Required environment variable"
+                    )
+                    or variable is None
+                ):
+                    break
+                if variable in probed_variables:
+                    break
+                probed_variables.append(variable)
+                step.probed_variables.append(variable)
+                if probe_attempts >= _MAX_ENV_PROBES:
+                    break
+
+                if total_timeout is not None:
+                    remaining_total = total_timeout - (
+                        time.monotonic() - command_run_started_at
+                    )
+                    if remaining_total <= 0:
+                        result = _CommandResult(
+                            exit_code=124,
+                            output="",
+                            timed_out=True,
+                            timeout_kind="total",
+                        )
+                        diagnosis = _timeout_diagnosis(None, "total")
+                        step.elapsed = time.monotonic() - started_at
+                        break
+                    probe_timeout = min(timeout_seconds, remaining_total)
+                else:
+                    probe_timeout = timeout_seconds
+
+                typer.echo(
+                    f"[PROBE] Retrying README step "
+                    f"{_readme_failure_number(steps, index)} with a placeholder "
+                    f"for {variable}."
+                )
+                try:
+                    probe_result = shell.run(
+                        f"export {variable}={shlex.quote(_ENV_PROBE_PLACEHOLDER)}",
+                        timeout_seconds=probe_timeout,
+                        timeout_kind="total" if total_timeout is not None else "command",
+                    )
+                except (
+                    docker.errors.DockerException,
+                    requests.exceptions.RequestException,
+                ) as exc:
+                    raise DockerExecutionError(
+                        f"Could not set a probe placeholder for {variable}: {exc}"
+                    ) from exc
+                if probe_result.timed_out:
+                    result = probe_result
+                    effective_timeout = probe_timeout
+                    diagnosis = _timeout_diagnosis(
+                        probe_result.last_output_age,
+                        probe_result.timeout_kind,
+                    )
+                    step.elapsed = time.monotonic() - started_at
+                    break
+                if probe_result.exit_code != 0:
+                    raise DockerExecutionError(
+                        f"Could not set a probe placeholder for {variable}."
+                    )
+                active_placeholders.add(variable)
+                probe_attempts += 1
+                result = None
+
+            elapsed = step.elapsed
             if result.exit_code == 0:
                 step.status = "PASS"
                 step.exit_code = result.exit_code
                 step.output_tail = result.output
+                step.passed_with_placeholders = bool(active_placeholders)
                 step_directory = _directory_after_cd(
                     current_directory,
                     step.command,
@@ -1474,29 +1733,40 @@ def run_commands(
                 if step_directory is not None:
                     current_directory = step_directory
                 current_python_environment = step_python_environment
-                label = (
-                    " (ran despite earlier failure)"
-                    if step.ran_despite_failure
-                    else ""
-                )
+                labels = []
+                if step.ran_despite_failure:
+                    labels.append("ran despite earlier failure")
+                if step.passed_with_placeholders:
+                    labels.append("passed with placeholders")
+                label = f" ({'; '.join(labels)})" if labels else ""
+                prefix = "[setup-doctor prerequisite] " if step.is_prerequisite else ""
                 typer.echo(
-                    f"[PASS] {_mask_secrets(step.command, secrets)}{label} "
+                    f"[PASS] {prefix}{_mask_secrets(step.command, secrets)}{label} "
                     f"({elapsed:.2f}s)"
                 )
+                if step.is_prerequisite and node_engine is not None:
+                    installed_node_version = _container_node_version(container)
+                    node_version_warning = _node_version_warning(
+                        node_engine,
+                        installed_node_version,
+                    )
                 continue
 
-            step.status = "timeout" if result.timed_out else "FAIL"
+            environment_failure = step.is_prerequisite or (
+                diagnosis is not None
+                and diagnosis.title.startswith(
+                    "The container image does not include "
+                )
+            )
+            step.status = (
+                "environment"
+                if environment_failure
+                else "timeout"
+                if result.timed_out
+                else "FAIL"
+            )
             step.exit_code = result.exit_code
             step.output_tail = result.output
-            cd_diagnosis = (
-                _missing_repo_cd_diagnosis(
-                    step.command,
-                    repo,
-                    result.output,
-                )
-                if repo is not None
-                else None
-            )
             step.diagnosis = _report_failure(
                 step.command,
                 result.exit_code,
@@ -1504,12 +1774,14 @@ def run_commands(
                 elapsed,
                 timed_out=result.timed_out,
                 diagnostic_output=result.diagnostic_output,
-                diagnosis_override=cd_diagnosis,
+                diagnosis_override=diagnosis,
                 timeout_seconds=effective_timeout,
                 timeout_kind=result.timeout_kind,
                 last_output_age=result.last_output_age,
                 secrets=secrets,
                 ran_despite_failure=step.ran_despite_failure,
+                environment_failure=environment_failure,
+                is_prerequisite=step.is_prerequisite,
             )
             failed_contexts.append(
                 (
@@ -1568,5 +1840,21 @@ def run_commands(
                 image=image,
                 environment_names=environment_names,
                 secrets=secrets,
+                probed_variables=probed_variables,
+                node_version_warning=node_version_warning,
+                node_engine=node_engine,
             )
-    return RunResult(steps=steps, completed=run_completed)
+    if probed_variables:
+        typer.echo(
+            "Warning: steps passed only with placeholders are not verified "
+            "with real environment values."
+        )
+        typer.echo(f"Variables this project needs: {', '.join(probed_variables)}")
+        typer.echo("Generated .env.example:")
+        typer.echo(_probe_env_example(probed_variables))
+    return RunResult(
+        steps=steps,
+        completed=run_completed,
+        probed_variables=probed_variables,
+        node_version_warning=node_version_warning,
+    )

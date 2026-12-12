@@ -75,6 +75,33 @@ def choose_image(project_root: Path) -> tuple[str, str]:
     return _DEFAULT_IMAGE, "no supported runtime version was found; using the default image."
 
 
+def needs_node_prerequisite(project_root: Path, image: str) -> bool:
+    """Return whether a mixed Python/Node project needs Node added to its image."""
+    return (
+        "node" not in image.casefold()
+        and (project_root / "package.json").is_file()
+        and _has_python_files(project_root)
+    )
+
+
+def node_engine_requirement(project_root: Path) -> Optional[str]:
+    """Read package.json engines.node when it is a usable string."""
+    package_json = project_root / "package.json"
+    if not package_json.is_file():
+        return None
+    try:
+        package_data = json.loads(package_json.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(package_data, dict):
+        return None
+    engines = package_data.get("engines")
+    if not isinstance(engines, dict):
+        return None
+    node_engine = engines.get("node")
+    return node_engine if isinstance(node_engine, str) else None
+
+
 def _python_version_in(value: str) -> Optional[str]:
     match = _PYTHON_VERSION.search(value)
     if match is None:

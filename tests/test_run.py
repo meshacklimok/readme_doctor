@@ -26,6 +26,7 @@ class FakeContainer:
         self.work_directory_ready = False
         self.copy_error: Optional[Exception] = None
         self.id = "fake-container"
+        self.node_version: Optional[bytes] = b"v20.0.0\n"
         self.client = SimpleNamespace(api=FakeAPI(self))
 
     def start(self) -> None:
@@ -37,6 +38,12 @@ class FakeContainer:
     def exec_run(
         self, command: list[str], workdir: str
     ) -> SimpleNamespace:
+        if command == ["node", "--version"]:
+            self.events.append("node-version")
+            return SimpleNamespace(
+                exit_code=0 if self.node_version is not None else 127,
+                output=self.node_version or b"",
+            )
         self.events.append("mkdir")
         assert command == ["mkdir", "-p", "/work"]
         assert workdir == "/"
@@ -94,7 +101,7 @@ class FakeAPI:
 
 
 class FakeSocketIO:
-    def __init__(self, sock: FakeInteractiveSocket) -> None:
+    def __init__(self, sock: "FakeInteractiveSocket") -> None:
         self._sock = sock
 
 
@@ -118,6 +125,9 @@ class FakeInteractiveSocket:
         marker_match = re.search(r"(__SETUP_DOCTOR_STEP_[a-f0-9]+__)", command)
         assert marker_match is not None
         self.container.commands.append(command)
+        if command.lstrip().startswith("export "):
+            self.buffer.extend(f"\n{marker_match.group(1)}:0\n".encode())
+            return
         result = self.container.results.pop(0)
         self.buffer.extend(result.output)
         if result.block:
@@ -238,7 +248,7 @@ def test_run_reports_all_steps_passing_and_reuses_container(tmp_path, monkeypatc
     }
     assert container.removed
     assert client.closed
-    assert "Verdict: A newcomer could follow this README" in result.stdout
+    assert "Verdict: README steps passed" in result.stdout
 
 
 def test_run_auto_selects_python_image_and_explains_choice(tmp_path, monkeypatch) -> None:
@@ -276,6 +286,9 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
     assert set(payload) == {
         "image",
         "environment_variables",
+        "probed_environment_variables",
+        "probe_env_example",
+        "node_version_warning",
         "steps",
         "summary",
         "verdict",
@@ -290,11 +303,17 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
         "exit_code",
         "output_tail",
         "ran_despite_failure",
+        "is_prerequisite",
+        "passed_with_placeholders",
+        "probed_variables",
         "diagnosis",
     }
     assert step["command"] == "echo hello"
     assert step["status"] == "PASS"
     assert step["ran_despite_failure"] is False
+    assert step["is_prerequisite"] is False
+    assert step["passed_with_placeholders"] is False
+    assert step["probed_variables"] == []
     assert isinstance(step["duration"], float)
     assert step["exit_code"] == 0
     assert step["output_tail"] == "hello"
@@ -302,10 +321,11 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
     assert payload["summary"] == {
         "passed": 1,
         "failed": 0,
+        "environment": 0,
         "skipped": 0,
         "not_run": 0,
     }
-    assert payload["verdict"] == "A newcomer could follow this README"
+    assert payload["verdict"] == "README steps passed"
 
 
 def test_env_file_and_explicit_env_are_passed_and_secrets_are_redacted(
@@ -453,6 +473,7 @@ def test_json_no_commands_returns_exit_code_two(tmp_path) -> None:
     assert payload["summary"] == {
         "passed": 0,
         "failed": 0,
+        "environment": 0,
         "skipped": 0,
         "not_run": 0,
     }
@@ -473,7 +494,7 @@ def test_json_docker_unavailable_returns_exit_code_three(tmp_path, monkeypatch) 
     assert result.exit_code == 3
     assert "Docker is unavailable" in result.stderr
     assert payload["steps"][0]["status"] == "Not run"
-    assert payload["verdict"] == "Run did not complete. No verdict."
+    assert payload["verdict"] == "Setup incomplete: environment or prerequisite problem"
 
 
 def test_run_writes_markdown_report_with_statuses_and_failure_details(
@@ -508,7 +529,7 @@ def test_run_writes_markdown_report_with_statuses_and_failure_details(
     assert "Problem: No compatible package version was found" in report
     assert "- Passed: 1" in report
     assert "- Failed: 1" in report
-    assert "Verdict: Setup breaks at step 2" in report
+    assert "Verdict: README breaks at step 2" in report
     assert "output line 10" in report
     assert "output line 9" not in report
     assert "**Last 15 lines of output:**" in report
@@ -539,9 +560,9 @@ def test_fallback_commands_are_not_reported_as_a_pass(tmp_path, monkeypatch) -> 
     report = report_path.read_text(encoding="utf-8")
     assert result.exit_code == 2
     assert "found outside an install section" in result.stdout
-    assert "Verdict: Run did not complete. No verdict." in result.stdout
-    assert "A newcomer could follow this README" not in result.stdout
-    assert "Verdict: Run did not complete. No verdict." in report
+    assert "Verdict: Setup incomplete: environment or prerequisite problem" in result.stdout
+    assert "README steps passed" not in result.stdout
+    assert "Verdict: Setup incomplete: environment or prerequisite problem" in report
 
 
 @pytest.mark.parametrize("with_report", [False, True])
@@ -568,10 +589,10 @@ def test_empty_commands_print_message_and_exit_nonzero(
 
     assert result.exit_code == 2
     assert expected in result.stdout
-    assert "A newcomer could follow this README" not in result.stdout
+    assert "README steps passed" not in result.stdout
     if with_report:
         assert expected in report_path.read_text(encoding="utf-8")
-        assert "A newcomer could follow this README" not in report_path.read_text(
+        assert "README steps passed" not in report_path.read_text(
             encoding="utf-8"
         )
 
@@ -587,8 +608,8 @@ def test_run_stops_at_first_failing_command_and_limits_output(tmp_path, monkeypa
     assert result.exit_code == 1
     assert "[FAIL] echo first" in result.stdout
     assert "Exit code: 2" in result.stdout
-    assert "Summary: 0 passed, 1 failed, 0 skipped." in result.stdout
-    assert "Verdict: Setup breaks at step 1" in result.stdout
+    assert "Summary: 0 passed, 1 failed, 0 environment, 0 skipped." in result.stdout
+    assert "Verdict: README breaks at step 1" in result.stdout
     assert "output line 4" not in result.stdout
     assert "output line 5" in result.stdout
     assert "output line 24" in result.stdout
@@ -742,7 +763,7 @@ def test_run_reports_timeout_and_stops(tmp_path, monkeypatch) -> None:
     assert "timed out after 0.01 seconds" in result.stdout
     assert "[TIMEOUT] slow-command" in result.stdout
     assert "Problem: Timed out with no output" in result.stdout
-    assert "Verdict: Step 1 timed out" in result.stdout
+    assert "Verdict: README breaks at step 1" in result.stdout
     assert "Exit code: 124" in result.stdout
     assert len(container.commands) == 1
     assert container.killed
@@ -778,7 +799,7 @@ def test_timeout_while_output_is_changing_suggests_a_larger_timeout(
     assert "Downloading package 80%" in result.stdout
     assert "Downloading package 25%" not in result.stdout
     assert "## Step 1: timeout" in report
-    assert "Verdict: Step 1 timed out" in report
+    assert "Verdict: README breaks at step 1" in report
 
 
 def test_total_timeout_is_reported_in_json_and_shown_in_command_header(
@@ -807,7 +828,7 @@ def test_total_timeout_is_reported_in_json_and_shown_in_command_header(
     assert result.exit_code == 1
     assert "per-command timeout: 5s; total timeout: 0.01s" in result.stderr
     assert payload["steps"][0]["status"] == "timeout"
-    assert payload["verdict"] == "Step 1 timed out"
+    assert payload["verdict"] == "README breaks at step 1"
     assert "--total-timeout" in payload["steps"][0]["diagnosis"]["fix"]
 
 
@@ -900,7 +921,9 @@ def test_missing_environment_failure_suggests_readme_updates(
     assert result.exit_code == 1
     assert "Problem: Required environment variable SECRET_KEY is missing" in result.stdout
     assert "What to fix in your README:" in result.output
-    assert "- Mention that SECRET_KEY is required and provide a .env.example." in report
+    assert (
+        "- Document these variables and add an .env.example: SECRET_KEY" in report
+    )
     assert cli._result_payload(
         "python:3.12-slim",
         [
@@ -917,7 +940,276 @@ def test_missing_environment_failure_suggests_readme_updates(
         found_outside_section=False,
         run_completed=True,
     )["what_to_fix_in_readme"] == [
-        "Mention that SECRET_KEY is required and provide a .env.example."
+        "Document these variables and add an .env.example: SECRET_KEY"
+    ]
+
+
+def test_probe_env_retries_with_hidden_placeholder_and_reports_variable_names(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [
+            _result(1, b"django.core.exceptions.ImproperlyConfigured: SECRET_KEY must be set"),
+            _result(0, b"setup-doctor-placeholder\n"),
+            _result(0, b"later output\n"),
+        ]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "probe-report.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "python manage.py check\necho later"),
+            "--probe-env",
+            "--yes",
+            "--format",
+            "json",
+            "--report",
+            str(report_path),
+        ],
+    )
+    payload = json.loads(result.stdout)
+    report = report_path.read_text(encoding="utf-8")
+
+    assert result.exit_code == 0
+    assert payload["probed_environment_variables"] == ["SECRET_KEY"]
+    assert payload["probe_env_example"].endswith("SECRET_KEY=")
+    assert "# Placeholders were used" in payload["probe_env_example"]
+    assert payload["steps"][0]["status"] == "PASS (passed with placeholders)"
+    assert payload["steps"][0]["probed_variables"] == ["SECRET_KEY"]
+    assert payload["steps"][1]["status"] == "PASS (passed with placeholders)"
+    assert "Variables this project needs: SECRET_KEY" in result.output
+    assert "passed only with placeholders" in result.output
+    assert "Variables this project needs: SECRET_KEY" in report
+    assert "SECRET_KEY=" in report
+    assert "setup-doctor-placeholder" not in result.output
+    assert "setup-doctor-placeholder" not in report
+    assert any("export SECRET_KEY=" in command for command in container.commands)
+
+
+def test_probe_env_stops_when_same_missing_variable_repeats(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [
+            _result(1, b"SECRET_KEY must be set"),
+            _result(1, b"SECRET_KEY must be set"),
+        ]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        ["run", _readme(tmp_path, "python manage.py check"), "--probe-env", "--yes"],
+    )
+
+    assert result.exit_code == 1
+    assert len(container.results) == 0
+    assert sum("export SECRET_KEY=" in command for command in container.commands) == 1
+    assert "Variables this project needs: SECRET_KEY" in result.stdout
+
+
+def test_probe_env_is_limited_to_fifteen_retries(tmp_path, monkeypatch) -> None:
+    results = [
+        _result(1, f"APP_SECRET_{index} must be set".encode())
+        for index in range(16)
+    ]
+    container = FakeContainer(results)
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        ["run", _readme(tmp_path, "python manage.py check"), "--probe-env", "--yes"],
+    )
+
+    assert result.exit_code == 1
+    assert len(container.results) == 0
+    assert sum(command.lstrip().startswith("export APP_SECRET_") for command in container.commands) == 15
+    assert "APP_SECRET_15" in result.stdout
+    assert "APP_SECRET_16" not in result.stdout
+
+
+def test_missing_runtime_is_environment_in_json_and_not_a_readme_failure(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer([_result(127, b"sh: npm: command not found")])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        ["run", _readme(tmp_path, "npm install"), "--yes", "--format", "json"],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 2
+    assert payload["steps"][0]["status"] == "environment"
+    assert payload["steps"][0]["diagnosis"]["title"] == (
+        "The container image does not include Node.js"
+    )
+    assert payload["summary"]["failed"] == 0
+    assert payload["summary"]["environment"] == 1
+    assert payload["verdict"] == "Setup incomplete: environment or prerequisite problem"
+    assert "State that Node.js is required." in payload["what_to_fix_in_readme"]
+
+
+def test_mixed_python_node_project_lists_and_runs_node_prerequisite(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "mixed"
+    project.mkdir()
+    (project / "manage.py").write_text("", encoding="utf-8")
+    (project / "package.json").write_text("{}", encoding="utf-8")
+    readme = project / "README.md"
+    readme.write_text("# Install\n\n```sh\nnpm install\n```\n", encoding="utf-8")
+    container = FakeContainer([_result(0), _result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "prerequisite.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(readme),
+            "--repo",
+            str(project),
+            "--yes",
+            "--report",
+            str(report_path),
+        ],
+    )
+    report = report_path.read_text(encoding="utf-8")
+
+    assert result.exit_code == 0
+    assert "1. [setup-doctor prerequisite] apt-get update && apt-get install -y" in result.stdout
+    assert "[PASS] [setup-doctor prerequisite] apt-get update" in result.stdout
+    assert container.commands[0].lstrip().startswith("apt-get update")
+    assert "## Step 1: PASS ([setup-doctor prerequisite])" in report
+    assert "Verdict: README steps passed" in result.stdout
+
+
+def test_no_prereqs_omits_mixed_project_node_install(tmp_path, monkeypatch) -> None:
+    project = tmp_path / "mixed"
+    project.mkdir()
+    (project / "app.py").write_text("", encoding="utf-8")
+    (project / "package.json").write_text("{}", encoding="utf-8")
+    readme = project / "README.md"
+    readme.write_text("# Install\n\n```sh\nnpm install\n```\n", encoding="utf-8")
+    container = FakeContainer([_result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(readme),
+            "--repo",
+            str(project),
+            "--no-prereqs",
+            "--yes",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "[setup-doctor prerequisite]" not in result.stdout
+    assert len(container.commands) == 1
+    assert container.commands[0].lstrip().startswith("npm install")
+
+
+def test_report_warns_when_node_engine_exceeds_installed_version(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "frontend"
+    project.mkdir()
+    (project / "package.json").write_text(
+        json.dumps({"engines": {"node": ">=20"}}),
+        encoding="utf-8",
+    )
+    readme = project / "README.md"
+    readme.write_text("# Install\n\n```sh\necho ready\n```\n", encoding="utf-8")
+    container = FakeContainer([_result(0)])
+    container.node_version = b"v18.19.0\n"
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "node-version.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(readme),
+            "--repo",
+            str(project),
+            "--yes",
+            "--format",
+            "json",
+            "--report",
+            str(report_path),
+        ],
+    )
+    payload = json.loads(result.stdout)
+    report = report_path.read_text(encoding="utf-8")
+
+    assert result.exit_code == 0
+    assert payload["node_version_warning"] == (
+        "package.json requests Node.js >=20, but the container has Node.js 18.19.0."
+    )
+    assert "Runtime warning:" in report
+    assert "Node.js >=20" in report
+
+
+def test_readme_suggestions_are_specific_and_absent_for_unknown_failures() -> None:
+    runtime = runner.StepResult(
+        command="npm install",
+        status="environment",
+        diagnosis=runner.diagnose("npm install", 127, "npm: command not found"),
+    )
+    unknown = runner.StepResult(command="custom-command", status="FAIL")
+
+    assert runner._readme_improvements([runtime], node_engine=">=20") == [
+        "State that Node.js >=20 is required."
+    ]
+    assert runner._readme_improvements([unknown]) == []
+
+
+def test_readme_suggestions_identify_system_packages_and_missing_folders(
+    tmp_path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    folder_diagnosis = runner._missing_repo_cd_diagnosis(
+        "cd frontend",
+        str(repo),
+        "bash: cd: frontend: No such file or directory",
+    )
+    assert folder_diagnosis is not None
+    missing_folder = runner.StepResult(
+        command="cd frontend",
+        status="FAIL",
+        diagnosis=folder_diagnosis,
+    )
+    missing_library = runner.StepResult(
+        command="pip install psycopg",
+        status="FAIL",
+        diagnosis=runner.diagnose(
+            "pip install psycopg",
+            1,
+            "Error: pg_config executable not found.",
+        ),
+    )
+
+    assert runner._readme_improvements([missing_folder]) == [
+        "The README refers to a folder that isn't in the repo."
+    ]
+    assert runner._readme_improvements([missing_library]) == [
+        "List the system package to install (e.g. libpq-dev)."
     ]
 
 
@@ -1159,7 +1451,12 @@ def test_shell_prompts_and_echoed_commands_are_removed_from_outputs(
 
 @pytest.mark.parametrize(
     "prompt",
-    ["((.venv) ) bash-5.2# ", "(venv) bash-5.2# "],
+    [
+        "((.venv) ) bash-5.2# ",
+        "(.venv) bash-5.2# ",
+        "(venv) bash-5.2# ",
+        "bash-5.2# ",
+    ],
 )
 def test_shell_output_cleanup_strips_activated_environment_prompts(
     prompt: str,
@@ -1352,8 +1649,8 @@ def test_incomplete_run_has_no_verdict_and_exits_nonzero(tmp_path, monkeypatch) 
     result = CliRunner().invoke(app, ["run", _readme(tmp_path), "--yes"])
 
     assert result.exit_code == 2
-    assert "Verdict: Run did not complete. No verdict." in result.stdout
-    assert "A newcomer could follow this README" not in result.stdout
+    assert "Verdict: Setup incomplete: environment or prerequisite problem" in result.stdout
+    assert "README steps passed" not in result.stdout
 
 
 def test_internal_error_prints_message_and_reports_not_run_steps(
@@ -1375,7 +1672,7 @@ def test_internal_error_prints_message_and_reports_not_run_steps(
     assert "Setup Doctor hit an internal error: unexpected runner bug" in result.output
     assert "Traceback" not in result.output
     assert "## Step 1: Not run" in report
-    assert "Verdict: Run did not complete. No verdict." in report
+    assert "Verdict: Setup incomplete: environment or prerequisite problem" in report
 
 
 @pytest.mark.docker
@@ -1667,8 +1964,8 @@ def test_long_running_commands_are_skipped_and_later_steps_continue(
     assert result.exit_code == 0
     assert "[SKIPPED (long running)] python manage.py runserver" in result.stdout
     assert "[PASS] echo ready" in result.stdout
-    assert "Summary: 1 passed, 0 failed, 1 skipped." in result.stdout
-    assert "Verdict: A newcomer could follow this README" in result.stdout
+    assert "Summary: 1 passed, 0 failed, 0 environment, 1 skipped." in result.stdout
+    assert "Verdict: README steps passed" in result.stdout
     assert len(container.commands) == 1
 
 

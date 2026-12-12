@@ -132,23 +132,22 @@ _RULES = [
     ),
 ]
 
+_ENVIRONMENT_VARIABLE_NAME = r"([A-Z][A-Z0-9_]{2,})"
+_KEY_ERROR_VARIABLE_NAME = r"([A-Z][A-Z0-9_]*)"
 _ENVIRONMENT_VARIABLE_PATTERNS = (
-    re.compile(r"\bKeyError:\s*['\"]([A-Z_][A-Z0-9_]*)['\"]"),
-    re.compile(r"\bSet\s+the\s+([A-Z_][A-Z0-9_]*)\s+environment variable\b", re.IGNORECASE),
     re.compile(
-        r"\b([A-Z_][A-Z0-9_]*)\s+environment variable\s+"
-        r"(?:is\s+)?(?:missing|required|not set|must be set)\b",
-        re.IGNORECASE,
+        rf"\b{_ENVIRONMENT_VARIABLE_NAME}\s+"
+        r"(?i:must be set|is not set|is required|is missing)\b"
     ),
     re.compile(
-        r"\benvironment variable\s*[:=]?\s*([A-Z_][A-Z0-9_]*)\b",
-        re.IGNORECASE,
+        rf"(?i:\benvironment variable)\s*[:=]?\s*"
+        rf"{_ENVIRONMENT_VARIABLE_NAME}\b"
     ),
     re.compile(
-        r"\b([A-Z_][A-Z0-9_]*)\b"
-        r"(?:\s+(?:setting|value|configuration))?\s+"
-        r"(?:must be set|is not set|is required|is missing|must not be empty)\b",
-        re.IGNORECASE,
+        rf"\b{_ENVIRONMENT_VARIABLE_NAME}\s+(?i:environment variable)\b"
+    ),
+    re.compile(
+        rf"(?i:\bKeyError):\s*['\"]{_KEY_ERROR_VARIABLE_NAME}['\"]"
     ),
 )
 _MISSING_ENVIRONMENT_CONTEXT = re.compile(
@@ -156,21 +155,70 @@ _MISSING_ENVIRONMENT_CONTEXT = re.compile(
     r"must not be empty|not configured|ImproperlyConfigured)",
     re.IGNORECASE,
 )
+_MISSING_TOOL_CONTEXT = re.compile(
+    r"(?:command\s+not found|not found|no such file(?: or directory)?|"
+    r"executable file not found|could not be found)",
+    re.IGNORECASE,
+)
+_MISSING_TOOL_NAMES = {
+    "npm": "Node.js",
+    "node": "Node.js",
+    "npx": "Node.js",
+    "yarn": "Node.js",
+    "pnpm": "Node.js",
+    "go": "Go",
+    "cargo": "Rust",
+    "rustc": "Rust",
+    "java": "Java",
+    "javac": "Java",
+    "mvn": "Maven",
+    "gradle": "Gradle",
+    "php": "PHP",
+    "composer": "Composer",
+    "ruby": "Ruby",
+    "gem": "RubyGems",
+    "bundle": "Ruby",
+    "dotnet": ".NET",
+    "swift": "Swift",
+    "mix": "Elixir",
+}
+
+
+def missing_environment_variable(output: str) -> Optional[str]:
+    """Extract a valid uppercase environment variable name from an error."""
+    for pattern in _ENVIRONMENT_VARIABLE_PATTERNS:
+        match = pattern.search(output)
+        if match is not None:
+            return match.group(1)
+    return None
+
+
+def _missing_tool(output: str) -> Optional[tuple[str, str]]:
+    if _MISSING_TOOL_CONTEXT.search(output) is None:
+        return None
+    for command, runtime in _MISSING_TOOL_NAMES.items():
+        name = re.escape(command)
+        patterns = (
+            rf"(?<![\w.-]){name}(?![\w.-])\s*:\s*"
+            r"(?:(?:command|executable file)\s+)?not found\b",
+            rf"(?<![\w.-]){name}(?![\w.-])\s+"
+            r"(?:command\s+)?not found\b",
+            rf"\b(?:command\s+)?not found\s*:?\s*['\"]?{name}(?![\w.-])",
+            rf"(?<![\w.-]){name}(?![\w.-])\s*:\s*"
+            r"no such file(?: or directory)?\b",
+            rf"\bno such file(?: or directory)?\b[^:\n]*:\s*['\"]?{name}(?![\w.-])",
+            rf"['\"]?{name}['\"]?[^:\n]*executable file not found",
+            rf"['\"]?{name}['\"]?[^:\n]*could not be found",
+        )
+        if any(re.search(pattern, output, re.IGNORECASE) for pattern in patterns):
+            return command, runtime
+    return None
 
 
 def diagnose(command: str, exit_code: int, output: str) -> Optional[Diagnosis]:
     """Return the first matching common failure diagnosis, if any."""
-    if exit_code != 0 and _MISSING_ENVIRONMENT_CONTEXT.search(output):
-        variable = next(
-            (
-                match.group(1)
-                for pattern in _ENVIRONMENT_VARIABLE_PATTERNS
-                if (match := pattern.search(output)) is not None
-            ),
-            None,
-        )
-        if variable is None and re.search(r"\bSECRET_KEY\b", output, re.IGNORECASE):
-            variable = "SECRET_KEY"
+    if exit_code not in {0, 124} and _MISSING_ENVIRONMENT_CONTEXT.search(output):
+        variable = missing_environment_variable(output)
         if variable is not None:
             return Diagnosis(
                 title=f"Required environment variable {variable} is missing",
@@ -187,6 +235,22 @@ def diagnose(command: str, exit_code: int, output: str) -> Optional[Diagnosis]:
             "The application expects a configuration value that was not provided.",
             "Configure the required variable in the application's environment or settings.",
         )
+
+    if exit_code not in {0, 124}:
+        missing_tool = _missing_tool(output)
+        if missing_tool is not None:
+            command_name, runtime = missing_tool
+            return Diagnosis(
+                title=f"The container image does not include {runtime}",
+                explanation=(
+                    f"The setup command needs {command_name}, but that runtime/tool "
+                    "is not available in the container image."
+                ),
+                fix=(
+                    f"Use an image that includes {runtime}, or add it as a documented "
+                    "container prerequisite."
+                ),
+            )
 
     for rule in _RULES:
         if rule.exit_codes:
