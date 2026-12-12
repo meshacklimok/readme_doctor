@@ -9,6 +9,7 @@ from typing import Optional
 
 import typer
 
+from setup_doctor.batch import read_repository_urls, render_markdown, run_batch
 from setup_doctor.extract import extract_commands_with_fallback
 from setup_doctor.image import (
     choose_image,
@@ -19,6 +20,7 @@ from setup_doctor.runner import (
     DockerExecutionError,
     DockerUnavailableError,
     ImagePullError,
+    NetworkPolicy,
     RepositoryError,
     RunResult,
     StepResult,
@@ -109,6 +111,7 @@ def _result_payload(
     probed_variables: Optional[list[str]] = None,
     node_version_warning: Optional[str] = None,
     node_engine: Optional[str] = None,
+    network_policy: str = "on",
 ) -> dict[str, object]:
     secrets = secrets or []
     probed_variables = probed_variables or []
@@ -129,6 +132,7 @@ def _result_payload(
 
     return {
         "image": image,
+        "network_policy": network_policy,
         "environment_variables": environment_names or [],
         "probed_environment_variables": probed_variables,
         "probe_env_example": _probe_env_example(probed_variables),
@@ -274,6 +278,8 @@ def run(
     keep_going: bool = typer.Option(False, "--keep-going"),
     probe_env: bool = typer.Option(False, "--probe-env"),
     no_prereqs: bool = typer.Option(False, "--no-prereqs"),
+    network: NetworkPolicy = typer.Option(NetworkPolicy.ON, "--network"),
+    work_size_mb: int = typer.Option(2048, "--work-size-mb", min=1),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
     """Run extracted setup commands in a disposable Docker container."""
@@ -329,6 +335,8 @@ def run(
                     image=image,
                     environment_names=environment_names,
                     secrets=secrets,
+                    network_policy=network.value,
+                    work_size_mb=work_size_mb,
                 )
                 with report.open("a", encoding="utf-8") as report_file:
                     report_file.write(f"\n{_NO_COMMANDS_MESSAGE}\n")
@@ -346,6 +354,7 @@ def run(
                 no_commands=True,
                 environment_names=environment_names,
                 secrets=secrets,
+                network_policy=network.value,
             )
             try:
                 _write_json(payload, output)
@@ -395,7 +404,8 @@ def run(
     )
     typer.echo(
         f"Commands to run (per-command timeout: {timeout:g}s; "
-        f"total timeout: {total_timeout_label}):",
+        f"total timeout: {total_timeout_label}; "
+        f"network policy: {network.value}):",
         err=json_mode,
     )
     if environment_names:
@@ -433,6 +443,8 @@ def run(
                     environment_names=environment_names,
                     secrets=secrets,
                     node_engine=node_engine,
+                    network_policy=network.value,
+                    work_size_mb=work_size_mb,
                 )
             except OSError as exc:
                 typer.echo(
@@ -450,6 +462,7 @@ def run(
                         environment_names=environment_names,
                         secrets=secrets,
                         node_engine=node_engine,
+                        network_policy=network.value,
                     ),
                     output,
                 )
@@ -489,6 +502,8 @@ def run(
                     probe_env=probe_env,
                     node_engine=node_engine,
                     project_root=project_root,
+                    network_policy=network.value,
+                    work_size_mb=work_size_mb,
                 )
         else:
             run_result = run_commands(
@@ -509,6 +524,8 @@ def run(
                 probe_env=probe_env,
                 node_engine=node_engine,
                 project_root=project_root,
+                network_policy=network.value,
+                work_size_mb=work_size_mb,
             )
         steps = run_result.steps
     except DockerUnavailableError as exc:
@@ -533,12 +550,22 @@ def run(
                     environment_names=environment_names,
                     secrets=secrets,
                     node_engine=node_engine,
+                    network_policy=network.value,
+                    work_size_mb=work_size_mb,
                 )
             except OSError as report_error:
                 error_message += (
                     " Could not write report: "
                     f"{_mask_secrets(str(report_error), secrets)}"
                 )
+
+    if network == NetworkPolicy.OFF and any(
+        step.status in {"FAIL", "timeout"} for step in steps
+    ):
+        typer.echo(
+            "Network policy is off; container commands cannot access the network.",
+            err=json_mode,
+        )
 
     if json_mode:
         progress_text = progress.getvalue()
@@ -558,6 +585,7 @@ def run(
             probed_variables=run_result.probed_variables,
             node_version_warning=run_result.node_version_warning,
             node_engine=node_engine,
+            network_policy=network.value,
         )
         exit_code = _exit_code(
             steps,
@@ -617,6 +645,72 @@ def clean() -> None:
         f"Removed {removed_containers} setup-doctor containers and "
         f"{removed_volumes} package-cache volumes."
     )
+
+
+@app.command()
+def batch(
+    path: Path,
+    output: Path = typer.Option(Path("results.md"), "--output"),
+    json_output: Path = typer.Option(Path("results.json"), "--json"),
+    timeout: float = typer.Option(600, "--timeout"),
+    cache: bool = typer.Option(False, "--cache"),
+    probe_env: bool = typer.Option(False, "--probe-env"),
+    keep_going: bool = typer.Option(False, "--keep-going"),
+    network: NetworkPolicy = typer.Option(NetworkPolicy.ON, "--network"),
+    work_size_mb: int = typer.Option(2048, "--work-size-mb", min=1),
+    yes_run_untrusted: bool = typer.Option(False, "--yes-run-untrusted"),
+    limit: Optional[int] = typer.Option(None, "--limit", min=1),
+) -> None:
+    """Run setup checks against public repositories listed in PATH."""
+    if not yes_run_untrusted:
+        raise typer.BadParameter(
+            "Batch executes untrusted README commands. "
+            "Pass --yes-run-untrusted to acknowledge the risk.",
+            param_hint="--yes-run-untrusted",
+        )
+    if timeout <= 0:
+        raise typer.BadParameter("--timeout must be greater than zero.", param_hint="--timeout")
+    if not path.is_file():
+        raise typer.BadParameter(f"File does not exist: {path}", param_hint="path")
+    if output.expanduser().resolve() == json_output.expanduser().resolve():
+        raise typer.BadParameter(
+            "--output and --json must refer to different files.",
+            param_hint="--json",
+        )
+
+    try:
+        repos = read_repository_urls(path, limit=limit)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="PATH") from exc
+
+    typer.echo(
+        "WARNING: README commands will execute inside disposable Docker "
+        "containers. Docker is not a perfect sandbox. "
+        f"Network policy: {network.value}."
+    )
+    payload, interrupted = run_batch(
+        repos,
+        timeout=timeout,
+        cache=cache,
+        probe_env=probe_env,
+        keep_going=keep_going,
+        network_policy=network.value,
+        work_size_mb=work_size_mb,
+    )
+    try:
+        output.write_text(render_markdown(payload), encoding="utf-8")
+        json_output.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        typer.echo(f"Could not write batch results: {exc.strerror or exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo("Markdown and JSON batch results written.")
+    if interrupted:
+        typer.echo("Batch interrupted; partial results were written.", err=True)
+        raise typer.Exit(code=130)
 
 
 if __name__ == "__main__":

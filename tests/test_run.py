@@ -27,6 +27,7 @@ class FakeContainer:
         self.copy_error: Optional[Exception] = None
         self.id = "fake-container"
         self.node_version: Optional[bytes] = b"v20.0.0\n"
+        self.work_size_kib = 0
         self.client = SimpleNamespace(api=FakeAPI(self))
 
     def start(self) -> None:
@@ -36,7 +37,7 @@ class FakeContainer:
         self.killed = True
 
     def exec_run(
-        self, command: list[str], workdir: str
+        self, command: list[str], workdir: str, user: Optional[str] = None
     ) -> SimpleNamespace:
         if command == ["node", "--version"]:
             self.events.append("node-version")
@@ -44,11 +45,27 @@ class FakeContainer:
                 exit_code=0 if self.node_version is not None else 127,
                 output=self.node_version or b"",
             )
-        self.events.append("mkdir")
-        assert command == ["mkdir", "-p", "/work"]
-        assert workdir == "/"
-        self.work_directory_ready = True
-        return SimpleNamespace(exit_code=0, output=b"")
+        if command[:2] == ["/bin/sh", "-c"]:
+            self.events.append("user-create")
+            assert user == "0"
+            self.user_created = True
+            return SimpleNamespace(exit_code=0, output=b"")
+        if command == ["mkdir", "-p", "/work"]:
+            self.events.append("mkdir")
+            assert workdir == "/" and user == "0"
+            self.work_directory_ready = True
+            return SimpleNamespace(exit_code=0, output=b"")
+        if command[:3] == ["chmod", "-R", "a+rwX"]:
+            self.events.append("chmod")
+            assert self.work_directory_ready and user == "0"
+            return SimpleNamespace(exit_code=0, output=b"")
+        if command == ["du", "-sk", "/work"]:
+            self.events.append("du")
+            return SimpleNamespace(
+                exit_code=0,
+                output=f"{self.work_size_kib}\t/work\n".encode(),
+            )
+        raise AssertionError(f"Unexpected container command: {command}")
 
     def put_archive(self, path: str, archive_data: bytes) -> bool:
         assert path == "/work"
@@ -69,7 +86,9 @@ class FakeAPI:
     def __init__(self, container: FakeContainer) -> None:
         self.container = container
         self.create_options: dict[str, object] = {}
-        self.socket = FakeInteractiveSocket(container)
+        self.sockets: dict[str, FakeInteractiveSocket] = {}
+        self.ready_markers: dict[str, str] = {}
+        self.exec_users: list[Optional[str]] = []
         self.return_raw_socket = False
 
     def exec_create(
@@ -81,23 +100,28 @@ class FakeAPI:
         stderr: bool,
         tty: bool,
         workdir: str,
+        user: Optional[str] = None,
     ) -> dict[str, str]:
         assert container_id == self.container.id
         assert stdin and stdout and stderr and tty
         self.container.events.append("shell")
-        self.create_options = {"cmd": cmd, "workdir": workdir}
-        self.ready_marker = re.search(
+        exec_id = f"persistent-shell-{len(self.sockets) + 1}"
+        self.create_options = {"cmd": cmd, "workdir": workdir, "user": user}
+        self.exec_users.append(user)
+        self.ready_markers[exec_id] = re.search(
             r"(__SETUP_DOCTOR_READY_[a-f0-9]+__)", cmd[-1]
         ).group(1)
-        return {"Id": "persistent-shell"}
+        self.sockets[exec_id] = FakeInteractiveSocket(self.container)
+        return {"Id": exec_id}
 
     def exec_start(self, exec_id: str, tty: bool, socket: bool) -> object:
-        assert exec_id == "persistent-shell"
+        assert exec_id in self.sockets
         assert tty and socket
-        self.socket.buffer.extend(f"{self.ready_marker}:ready\n".encode())
+        sock = self.sockets[exec_id]
+        sock.buffer.extend(f"{self.ready_markers[exec_id]}:ready\n".encode())
         if self.return_raw_socket:
-            return self.socket
-        return FakeSocketIO(self.socket)
+            return sock
+        return FakeSocketIO(sock)
 
 
 class FakeSocketIO:
@@ -153,6 +177,8 @@ class FakeClient:
         self.container = container
         self.pulled_images: list[str] = []
         self.create_options: dict[str, object] = {}
+        self.create_calls: list[dict[str, object]] = []
+        self.create_errors: list[Exception] = []
         self.closed = False
         self.leftover_containers: list[FakeContainer] = []
         self.container_list_options: dict[str, object] = {}
@@ -165,6 +191,9 @@ class FakeClient:
         self.volumes = FakeVolumes()
 
     def _create_container(self, image: str, **kwargs: object) -> FakeContainer:
+        self.create_calls.append({"image": image, **kwargs})
+        if self.create_errors:
+            raise self.create_errors.pop(0)
         self.container.events.append("create")
         self.create_options = {"image": image, **kwargs}
         return self.container
@@ -240,16 +269,33 @@ def test_run_reports_all_steps_passing_and_reuses_container(tmp_path, monkeypatc
     assert "VIRTUAL_ENV_DISABLE_PROMPT=1" in client.api.create_options["cmd"][4]
     assert client.pulled_images == ["python:3.12-slim"]
     assert client.create_options["command"] == ["sleep", "infinity"]
-    assert container.events == ["create", "start", "mkdir", "shell"]
+    assert container.events[:5] == [
+        "create",
+        "start",
+        "user-create",
+        "mkdir",
+        "chmod",
+    ]
     assert client.create_options["mem_limit"] == "1g"
     assert client.create_options["nano_cpus"] == 1_000_000_000
     assert client.create_options["privileged"] is False
+    assert client.create_options["cap_drop"] == ["ALL"]
+    assert client.create_options["security_opt"] == ["no-new-privileges:true"]
+    assert client.create_options["pids_limit"] == 512
+    assert client.create_options["network_mode"] == "bridge"
+    assert client.create_options["pid_mode"] == ""
+    assert client.create_options["ipc_mode"] == ""
+    assert client.create_options["devices"] == []
+    assert client.create_options["tmpfs"]["/tmp"].endswith("size=256m")
+    assert client.create_options["storage_opt"] == {"size": "2048M"}
     assert "volumes" not in client.create_options
     assert client.create_options["environment"] == {
         "PIP_PROGRESS_BAR": "off",
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         "npm_config_progress": "false",
+        "HOME": "/home/sdoctor",
     }
+    assert client.api.exec_users == ["sdoctor"]
     assert container.removed
     assert client.closed
     assert "Verdict: README steps passed" in result.stdout
@@ -274,6 +320,106 @@ def test_run_auto_selects_python_image_and_explains_choice(tmp_path, monkeypatch
     assert client.pulled_images == ["python:3.11-slim"]
 
 
+def test_network_off_is_reported_and_disables_container_networking(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer([_result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "network-report.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo offline"),
+            "--network",
+            "off",
+            "--work-size-mb",
+            "64",
+            "--yes",
+            "--format",
+            "json",
+            "--report",
+            str(report_path),
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 0
+    assert payload["network_policy"] == "off"
+    assert "network policy: off" in result.output
+    assert "Network policy: `off`" in report_path.read_text(encoding="utf-8")
+    assert client.create_options["network_mode"] == "none"
+    assert client.create_options["storage_opt"] == {"size": "64M"}
+
+
+def test_network_off_explains_network_dependent_command_failure(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [_result(1, b"Temporary failure in name resolution\n")]
+    )
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "pip install example"),
+            "--network",
+            "off",
+            "--yes",
+            "--format",
+            "json",
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 1
+    assert payload["steps"][0]["diagnosis"]["title"] == "Network or DNS failure"
+    assert payload["network_policy"] == "off"
+    assert "cannot access the network" in result.stderr
+
+
+def test_work_size_monitor_stops_run_when_storage_quota_is_unavailable(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer([])
+    container.work_size_kib = 2048
+    client = FakeClient(container)
+    client.create_errors.append(
+        docker.errors.APIError("storage-opt size is not supported by this driver")
+    )
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "work-limit.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo should-not-run"),
+            "--work-size-mb",
+            "1",
+            "--yes",
+            "--report",
+            str(report_path),
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "/work exceeded the configured 1 MiB size limit" in result.output
+    assert "live /work monitor (storage quota unavailable)" in report_path.read_text(
+        encoding="utf-8"
+    )
+    assert len(client.create_calls) == 2
+    assert "storage_opt" in client.create_calls[0]
+    assert "storage_opt" not in client.create_calls[1]
+    assert container.removed
+    assert client.closed
+
+
 def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) -> None:
     container = FakeContainer([_result(0, b"hello\n")])
     client = FakeClient(container)
@@ -287,8 +433,10 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
 
     assert result.exit_code == 0
     assert payload["image"] == "python:3.12-slim"
+    assert payload["network_policy"] == "on"
     assert set(payload) == {
         "image",
+        "network_policy",
         "environment_variables",
         "probed_environment_variables",
         "probe_env_example",
@@ -387,6 +535,10 @@ def test_env_file_and_explicit_env_are_passed_and_secrets_are_redacted(
     assert "env-file-secret" not in report
     assert "override-secret" not in report
     assert "HOST_ONLY" not in client.create_options["environment"]
+    assert "host-secret" not in result.output
+    assert "HOST_ONLY" not in report
+    assert "host-secret" not in report
+    assert "host-secret" not in json.dumps(payload)
     assert client.create_options["environment"]["SECRET_KEY"] == "env-file-secret"
     assert client.create_options["environment"]["API_TOKEN"] == "override-secret"
     assert client.create_options["environment"]["EXTRA_FLAG"] == "on"
@@ -1854,8 +2006,8 @@ def test_real_docker_named_package_cache_volumes_are_mounted() -> None:
     try:
         result = runner.run_commands(
             [
-                "grep -q ' /root/.cache/pip ' /proc/self/mountinfo && "
-                "grep -q ' /root/.npm ' /proc/self/mountinfo && echo cache-mounted"
+                "grep -q ' /home/sdoctor/.cache/pip ' /proc/self/mountinfo && "
+                "grep -q ' /home/sdoctor/.npm ' /proc/self/mountinfo && echo cache-mounted"
             ],
             image="python:3.12-slim",
             cache=True,
@@ -1866,6 +2018,71 @@ def test_real_docker_named_package_cache_volumes_are_mounted() -> None:
 
     assert result.steps[0].status == "PASS"
     assert "cache-mounted" in result.steps[0].output_tail
+
+
+@pytest.mark.docker
+def test_real_docker_runs_readme_steps_as_sdoctor_and_prerequisite_as_root() -> None:
+    steps = [
+        runner.StepResult("printf 'root-step=%s\\n' \"$(id -u)\"", is_prerequisite=True),
+        runner.StepResult("id -un"),
+    ]
+    try:
+        result = runner.run_commands(
+            ["id -un"],
+            image="python:3.12-slim",
+            step_results=steps,
+        )
+    except runner.DockerUnavailableError as exc:
+        pytest.skip(str(exc))
+
+    assert [step.status for step in result.steps] == ["PASS", "PASS"]
+    assert "root-step=0" in result.steps[0].output_tail
+    assert "sdoctor" in result.steps[1].output_tail
+
+
+@pytest.mark.docker
+def test_real_docker_cannot_write_to_a_host_path(tmp_path) -> None:
+    host_file = tmp_path / "host-test"
+    try:
+        result = runner.run_commands(
+            [f"mkdir -p {host_file.parent} && touch {host_file}"],
+            image="python:3.12-slim",
+        )
+    except runner.DockerUnavailableError as exc:
+        pytest.skip(str(exc))
+
+    assert result.steps[0].status == "PASS"
+    assert not host_file.exists()
+
+
+@pytest.mark.docker
+def test_real_docker_removes_labelled_container_after_keyboard_interrupt(
+    monkeypatch,
+) -> None:
+    try:
+        client = docker.from_env()
+        client.ping()
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"Docker is unavailable: {exc}")
+
+    def interrupt_progress(self, elapsed: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner._LiveProgress, "update", interrupt_progress)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_commands(
+                ["sleep 30"],
+                image="python:3.12-slim",
+                timeout_seconds=30,
+            )
+        remaining = client.containers.list(
+            all=True,
+            filters={"label": "setup-doctor=true"},
+        )
+        assert not remaining
+    finally:
+        client.close()
 
 
 def test_run_copies_local_repo_without_mounting_it(tmp_path, monkeypatch) -> None:
@@ -1884,7 +2101,14 @@ def test_run_copies_local_repo_without_mounting_it(tmp_path, monkeypatch) -> Non
     assert result.exit_code == 0
     assert "requirements.txt" in container.archived_files
     assert "volumes" not in client.create_options
-    assert container.events == ["create", "start", "mkdir", "copy", "shell"]
+    assert container.events[:6] == [
+        "create",
+        "start",
+        "user-create",
+        "mkdir",
+        "copy",
+        "chmod",
+    ]
     assert container.removed
 
 
@@ -1911,17 +2135,17 @@ def test_cache_mounts_named_volumes_and_reuses_existing_pip_volume(
     assert client.volumes.created == ["setup-doctor-npm-cache"]
     assert client.create_options["volumes"] == {
         "setup-doctor-pip-cache": {
-            "bind": "/root/.cache/pip",
+            "bind": "/home/sdoctor/.cache/pip",
             "mode": "rw",
         },
         "setup-doctor-npm-cache": {
-            "bind": "/root/.npm",
+            "bind": "/home/sdoctor/.npm",
             "mode": "rw",
         },
     }
     environment = client.create_options["environment"]
-    assert environment["PIP_CACHE_DIR"] == "/root/.cache/pip"
-    assert environment["npm_config_cache"] == "/root/.npm"
+    assert environment["PIP_CACHE_DIR"] == "/home/sdoctor/.cache/pip"
+    assert environment["npm_config_cache"] == "/home/sdoctor/.npm"
     assert client.create_options["labels"] == {"setup-doctor": "true"}
 
 
@@ -1986,7 +2210,13 @@ def test_repo_copy_failure_shows_details_and_still_removes_container(
     assert result.exit_code == 2
     assert "Could not copy the repo into the container." in result.output
     assert "Docker details: 404 Not Found: Could not find the file /work" in result.output
-    assert container.events == ["create", "start", "mkdir", "copy"]
+    assert container.events[:5] == [
+        "create",
+        "start",
+        "user-create",
+        "mkdir",
+        "copy",
+    ]
     assert container.removed
     assert client.closed
 

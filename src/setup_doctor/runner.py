@@ -14,6 +14,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from importlib.metadata import version
 from pathlib import Path
 from typing import Callable, Optional
@@ -36,9 +37,13 @@ from setup_doctor.diagnose import (
 _COMMAND_TIMEOUT_SECONDS = 300
 _OUTPUT_IDLE_TIMEOUT_SECONDS = 60
 _READ_POLL_SECONDS = 1.0
+_DEFAULT_WORK_SIZE_MB = 2048
+_TMPFS_SIZE = "256m"
+_PID_LIMIT = 512
+_SETUP_USER = "sdoctor"
 _CACHE_VOLUMES = {
-    "setup-doctor-pip-cache": "/root/.cache/pip",
-    "setup-doctor-npm-cache": "/root/.npm",
+    "setup-doctor-pip-cache": "/home/sdoctor/.cache/pip",
+    "setup-doctor-npm-cache": "/home/sdoctor/.npm",
 }
 _SETUP_DOCTOR_LABEL = "setup-doctor"
 _ENV_PROBE_PLACEHOLDER = "setup-doctor-placeholder"
@@ -113,6 +118,11 @@ class RunResult:
     completed: bool
     probed_variables: list[str] = field(default_factory=list)
     node_version_warning: Optional[str] = None
+
+
+class NetworkPolicy(str, Enum):
+    ON = "on"
+    OFF = "off"
 
 
 def is_long_running_command(command: str) -> bool:
@@ -471,6 +481,10 @@ class DockerExecutionError(RuntimeError):
     """Raised when Docker cannot create or run the setup container."""
 
 
+class WorkDirectoryLimitError(DockerExecutionError):
+    """Raised when /work exceeds its configured writable size limit."""
+
+
 def _create_client() -> docker.DockerClient:
     client: Optional[docker.DockerClient] = None
     try:
@@ -489,6 +503,91 @@ def _create_client() -> docker.DockerClient:
         raise DockerUnavailableError(
             "Docker is unavailable. Install Docker and make sure its daemon is running."
         ) from exc
+
+
+def _ensure_setup_user(
+    container: docker.models.containers.Container,
+) -> None:
+    # Keep user creation compatible with cap_drop=ALL; useradd may need shadow-file capabilities.
+    command = (
+        "set -eu; "
+        "if ! id -u sdoctor >/dev/null 2>&1; then "
+        "uid=10000; "
+        "while grep -q \"^[^:]*:[^:]*:${uid}:\" /etc/passwd || "
+        "grep -q \"^[^:]*:[^:]*:${uid}:\" /etc/group; "
+        "do uid=$((uid + 1)); done; "
+        "printf 'sdoctor:x:%s:%s:setup-doctor:/home/sdoctor:/bin/bash\\n' "
+        "\"$uid\" \"$uid\" >> /etc/passwd; "
+        "printf 'sdoctor:x:%s:\\n' \"$uid\" >> /etc/group; "
+        "fi; "
+        "mkdir -p /home/sdoctor; chmod 0777 /home/sdoctor"
+    )
+    result = container.exec_run(
+        ["/bin/sh", "-c", command],
+        workdir="/",
+        user="0",
+    )
+    if result.exit_code != 0:
+        details = _output_text(result.output).strip()
+        raise DockerExecutionError(
+            "Could not create the non-root sdoctor user in the container: "
+            f"{details or 'user setup failed'}"
+        )
+
+
+def _storage_option_unsupported(error: docker.errors.APIError) -> bool:
+    message = (
+        f"{error} {getattr(error, 'explanation', '')}"
+    ).casefold()
+    return (
+        ("storage-opt" in message or "storage option" in message)
+        and any(
+            phrase in message
+            for phrase in ("not supported", "unsupported", "only supported", "unknown")
+        )
+    )
+
+
+def _work_directory_size_bytes(
+    container: docker.models.containers.Container,
+) -> int:
+    try:
+        result = container.exec_run(
+            ["du", "-sk", "/work"],
+            workdir="/",
+            user="0",
+        )
+    except docker.errors.DockerException as exc:
+        raise DockerExecutionError(
+            f"Could not inspect /work size inside the container: {exc}"
+        ) from exc
+    if result.exit_code != 0:
+        details = _output_text(result.output).strip()
+        raise DockerExecutionError(
+            "Could not inspect /work size inside the container: "
+            f"{details or 'du failed'}"
+        )
+    try:
+        kibibytes = int(_output_text(result.output).split(maxsplit=1)[0])
+    except (IndexError, ValueError) as exc:
+        raise DockerExecutionError(
+            "Could not parse /work size reported by du."
+        ) from exc
+    return kibibytes * 1024
+
+
+def _check_work_directory_limit(
+    container: docker.models.containers.Container,
+    work_size_mb: int,
+) -> None:
+    used_bytes = _work_directory_size_bytes(container)
+    limit_bytes = work_size_mb * 1024 * 1024
+    if used_bytes > limit_bytes:
+        used_mb = used_bytes / (1024 * 1024)
+        raise WorkDirectoryLimitError(
+            f"/work exceeded the configured {work_size_mb} MiB size limit "
+            f"(current usage is {used_mb:.1f} MiB). The run was stopped."
+        )
 
 
 def _cache_mounts(client: docker.DockerClient) -> dict[str, dict[str, str]]:
@@ -734,7 +833,11 @@ class _OutputBuffer:
 class _PersistentShell:
     """Keep shell state alive between command steps in one container."""
 
-    def __init__(self, container: docker.models.containers.Container) -> None:
+    def __init__(
+        self,
+        container: docker.models.containers.Container,
+        user: str = _SETUP_USER,
+    ) -> None:
         self.container = container
         self.socket = None
         self._socket_wrapper: Optional[object] = None
@@ -763,6 +866,7 @@ class _PersistentShell:
             stderr=True,
             tty=True,
             workdir="/work",
+            user=user,
         )["Id"]
         socket_wrapper = api.exec_start(exec_id, tty=True, socket=True)
         self._socket_wrapper = socket_wrapper
@@ -1232,6 +1336,9 @@ def write_report(
     probed_variables: Optional[list[str]] = None,
     node_version_warning: Optional[str] = None,
     node_engine: Optional[str] = None,
+    network_policy: str = "on",
+    work_size_mb: int = _DEFAULT_WORK_SIZE_MB,
+    work_size_enforcement: str = "not-applied",
 ) -> None:
     secrets = secrets or []
     probed_variables = probed_variables or []
@@ -1239,6 +1346,8 @@ def write_report(
         "# setup-doctor run report",
         "",
         f"- Image: `{image}`",
+        f"- Network policy: `{network_policy}`",
+        f"- `/work` size limit: {work_size_mb} MiB ({work_size_enforcement})",
         f"- Date: {datetime.now().astimezone().date().isoformat()}",
         f"- setup-doctor version: {version('setup-doctor')}",
         "",
@@ -1376,8 +1485,16 @@ def run_commands(
     probe_env: bool = False,
     node_engine: Optional[str] = None,
     project_root: Optional[Path] = None,
+    network_policy: str = "on",
+    work_size_mb: int = _DEFAULT_WORK_SIZE_MB,
 ) -> RunResult:
     """Run commands sequentially in one resource-limited container."""
+    try:
+        active_network_policy = NetworkPolicy(network_policy)
+    except ValueError as exc:
+        raise ValueError("network_policy must be 'on' or 'off'.") from exc
+    if work_size_mb <= 0:
+        raise ValueError("work_size_mb must be greater than zero.")
     planned_steps = plan_steps(
         commands,
         repo=repo,
@@ -1401,6 +1518,8 @@ def run_commands(
     client: Optional[docker.DockerClient] = None
     container: Optional[docker.models.containers.Container] = None
     shell: Optional[_PersistentShell] = None
+    root_shell: Optional[_PersistentShell] = None
+    work_size_enforcement = "not-applied"
 
     for step in steps:
         if step.status.startswith("SKIPPED"):
@@ -1419,6 +1538,9 @@ def run_commands(
                 environment_names=environment_names,
                 secrets=secrets,
                 node_engine=node_engine,
+                network_policy=active_network_policy.value,
+                work_size_mb=work_size_mb,
+                work_size_enforcement=work_size_enforcement,
             )
         return RunResult(steps=steps, completed=True)
 
@@ -1452,6 +1574,7 @@ def run_commands(
             "PIP_PROGRESS_BAR": "off",
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
             "npm_config_progress": "false",
+            "HOME": "/home/sdoctor",
         }
         container_environment.update(environment)
         container_options: dict[str, object] = {
@@ -1459,9 +1582,25 @@ def run_commands(
             "mem_limit": "1g",
             "nano_cpus": 1_000_000_000,
             "privileged": False,
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            "pids_limit": _PID_LIMIT,
+            "network_mode": (
+                "bridge"
+                if active_network_policy == NetworkPolicy.ON
+                else "none"
+            ),
+            "pid_mode": "",
+            "ipc_mode": "",
+            "devices": [],
+            "tmpfs": {
+                "/tmp": f"rw,nosuid,nodev,size={_TMPFS_SIZE}",
+            },
+            "storage_opt": {"size": f"{work_size_mb}M"},
             "labels": {_SETUP_DOCTOR_LABEL: "true"},
             "environment": container_environment,
         }
+        work_size_enforcement = "storage-driver quota and live /work monitor"
         if cache:
             try:
                 cache_mounts = _cache_mounts(client)
@@ -1476,12 +1615,25 @@ def run_commands(
             ]
 
         try:
-            container = client.containers.create(image, **container_options)
+            try:
+                container = client.containers.create(image, **container_options)
+            except docker.errors.APIError as exc:
+                if not _storage_option_unsupported(exc):
+                    raise
+                container_options.pop("storage_opt")
+                work_size_enforcement = "live /work monitor (storage quota unavailable)"
+                typer.echo(
+                    "Docker storage-driver quotas are unavailable; "
+                    f"/work will be monitored against {work_size_mb} MiB."
+                )
+                container = client.containers.create(image, **container_options)
             container.start()
+            _ensure_setup_user(container)
             # /work cannot be the working directory until this command creates it.
             mkdir_result = container.exec_run(
                 ["mkdir", "-p", "/work"],
                 workdir="/",
+                user="0",
             )
             if mkdir_result.exit_code != 0:
                 details = _output_text(mkdir_result.output).strip()
@@ -1500,6 +1652,22 @@ def run_commands(
                         "Could not copy the repo into the container.\n"
                         "Docker details: put_archive returned no success."
                     )
+            permission_paths = ["/work"]
+            if cache:
+                permission_paths.extend(
+                    ["/home/sdoctor/.cache/pip", "/home/sdoctor/.npm"]
+                )
+            permission_result = container.exec_run(
+                ["chmod", "-R", "a+rwX", *permission_paths],
+                workdir="/",
+                user="0",
+            )
+            if permission_result.exit_code != 0:
+                details = _output_text(permission_result.output).strip()
+                raise DockerExecutionError(
+                    "Could not make the setup workspace writable by sdoctor: "
+                    f"{details or 'chmod failed'}"
+                )
             if repo is not None:
                 typer.echo(
                     f"Copied {copied_file_count} "
@@ -1513,7 +1681,7 @@ def run_commands(
             raise DockerExecutionError(f"Could not prepare the Docker container: {exc}") from exc
 
         try:
-            shell = _PersistentShell(container)
+            shell = _PersistentShell(container, user=_SETUP_USER)
         except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
             raise DockerExecutionError(
                 f"Could not start the persistent container shell: {exc}"
@@ -1535,6 +1703,19 @@ def run_commands(
         for index, step in enumerate(steps):
             if step.status != "Not run":
                 continue
+            active_shell = shell
+            if step.is_prerequisite:
+                if root_shell is None:
+                    try:
+                        root_shell = _PersistentShell(container, user="0")
+                    except (
+                        docker.errors.DockerException,
+                        requests.exceptions.RequestException,
+                    ) as exc:
+                        raise DockerExecutionError(
+                            f"Could not start the root prerequisite shell: {exc}"
+                        ) from exc
+                active_shell = root_shell
             if keep_going and failed_contexts:
                 next_directory = _directory_after_cd(
                     current_directory,
@@ -1604,14 +1785,22 @@ def run_commands(
                         timeout_kind = "total"
 
                 progress = _LiveProgress(_mask_secrets(step.command, secrets))
+
+                def update_progress(elapsed: float) -> None:
+                    _check_work_directory_limit(container, work_size_mb)
+                    progress.update(elapsed)
+
                 try:
                     if result is None or result.exit_code == 0:
-                        result = shell.run(
+                        _check_work_directory_limit(container, work_size_mb)
+                        result = active_shell.run(
                             step.command,
                             timeout_seconds=effective_timeout,
                             timeout_kind=timeout_kind,
-                            progress_callback=progress.update,
+                            progress_callback=update_progress,
                         )
+                        if not result.timed_out:
+                            _check_work_directory_limit(container, work_size_mb)
                 except (
                     docker.errors.DockerException,
                     requests.exceptions.RequestException,
@@ -1830,6 +2019,15 @@ def run_commands(
             except Exception as exc:
                 run_completed = False
                 typer.echo(f"Warning: could not close container shell: {exc}", err=True)
+        if root_shell is not None:
+            try:
+                root_shell.close()
+            except Exception as exc:
+                run_completed = False
+                typer.echo(
+                    f"Warning: could not close root prerequisite shell: {exc}",
+                    err=True,
+                )
         if container is not None:
             try:
                 container.remove(force=True)
@@ -1854,6 +2052,9 @@ def run_commands(
                 probed_variables=probed_variables,
                 node_version_warning=node_version_warning,
                 node_engine=node_engine,
+                network_policy=active_network_policy.value,
+                work_size_mb=work_size_mb,
+                work_size_enforcement=work_size_enforcement,
             )
     if probed_variables:
         typer.echo(

@@ -83,12 +83,55 @@ The action installs setup-doctor, runs the README checks, uploads the Markdown
 and JSON reports as an artifact, and fails the job if setup does not pass. See
 the [example workflow](docs/setup-doctor.yml).
 
+## Batch testing
+
+Test setup instructions from a list of public repositories one at a time:
+
+```text
+# Choose small, public Python repositories with an Installation or setup section.
+# https://github.com/OWNER/SMALL-PUBLIC-PYTHON-REPO.git
+```
+
+Save that list as `repos.txt`, then run:
+
+```sh
+setup-doctor batch repos.txt --yes-run-untrusted
+```
+
+Batch mode defaults to a 600-second per-command timeout and writes
+`results.md` and `results.json` in the current directory. Use `--output` and
+`--json` to choose different report paths, `--limit N` to check only the first
+N listed repositories, or `--cache`, `--probe-env`, `--keep-going`, and
+`--network off` to enable the corresponding run options. Use `--work-size-mb`
+to adjust the workspace limit. Batch cloning itself still uses host networking
+to fetch the listed repositories.
+
+Batch mode refuses to run unless `--yes-run-untrusted` is supplied. It warns
+that README commands execute inside disposable Docker containers and that
+Docker is not a perfect sandbox; use a disposable machine for untrusted
+repositories. Repositories are cloned with `git clone --depth 1` into a fresh
+temporary directory and removed after each check. The existing runner copies
+files into the container without host mounts or host environment variables,
+applies CPU and memory limits, skips commands marked unsafe, and cleans up its
+containers. Docker and the commands inside containers retain normal network
+access so images and setup dependencies can be downloaded. Suggested fixes are
+never executed.
+
+Repositories without a supported README or setup commands are recorded as
+skipped. A failure in one repository does not prevent later repositories from
+running. Reports include per-repository totals, diagnoses, common diagnosis
+titles, and the last five output lines for failures with no known diagnosis;
+common secret formats and local host paths are redacted. Ctrl+C stops the batch
+after cleanup and writes partial results.
+
 ## Safety and options
 
-Commands share one persistent Bash session; known server/watch commands are
-skipped unless `--run-servers` is set. When `--repo` is supplied, matching
-`git clone` and following `cd` commands are skipped because the repository is
-already copied to `/work`.
+README commands share one persistent Bash session as the non-root `sdoctor`
+user; labelled setup-doctor prerequisites, such as the optional Node.js install,
+run separately as root. Known server/watch commands are skipped unless
+`--run-servers` is set. When `--repo` is supplied, matching `git clone` and
+following `cd` commands are skipped because the repository is already copied to
+`/work`.
 
 Each command has a 300-second timeout by default. Use `--timeout` to change
 that limit, and `--total-timeout` to cap the total time spent running setup
@@ -96,6 +139,17 @@ commands. When a command times out, setup-doctor distinguishes active output
 from commands that have gone quiet. Progress bars and repeated output are
 collapsed in reports. Interactive terminals show a single elapsed-time line;
 non-interactive runs stay quiet.
+
+Container execution applies a 1 GiB memory limit, a one-CPU limit, a 512-process
+limit, drops all Linux capabilities, enables `no-new-privileges`, and uses a
+256 MiB `/tmp` tmpfs. Docker storage drivers that support per-container quotas
+also receive a writable-layer limit; setup-doctor monitors `/work` and stops
+the run if it exceeds the configurable 2 GiB default (`--work-size-mb`).
+`--network on` is the default; `--network off` disables container networking.
+This setting does not prevent Docker from pulling the selected image. The
+`install-only` policy is not offered: changing container network attachment
+between commands in a persistent shell is not reliably portable across Docker
+engines.
 
 Commands such as `git push`, `git commit`, `sudo`, `docker run`, `rm -rf`, and
 `curl | sh` are skipped as unsafe or unrelated to setup. `--allow-unsafe`
@@ -176,11 +230,34 @@ Useful options:
 - `--probe-env`: retry missing-variable failures with bounded placeholders.
 - `--keep-going`: run later steps that are independent of a failure.
 - `--no-prereqs`: omit the optional Node.js/npm prerequisite step.
+- `--network on|off`: select container networking (`on` by default).
+- `--work-size-mb N`: set the `/work` size limit in MiB (default: 2048).
+- `setup-doctor batch repos.txt --yes-run-untrusted`: test public repositories
+  sequentially and write Markdown and JSON batch reports; supports `--network`.
 - `setup-doctor clean`: remove setup-doctor containers and named cache volumes.
 
 Run verdicts are `README steps passed`, `README breaks at step N`, or
 `Setup incomplete: environment or prerequisite problem`. Missing runtimes such
 as Node.js are reported as environment problems, not README failures.
+
+## Threat model
+
+setup-doctor limits accidental or ordinary setup-command effects on the host by
+running commands in disposable Docker containers without host bind mounts or
+host environment variables. It applies CPU, memory, process, capability, and
+workspace-size limits; copies only repository files that pass its exclusions;
+and removes the container after the run. Setup commands cannot write directly
+to host paths. Outside the container, setup-doctor writes requested report/JSON
+files and optional named package-cache volumes; batch mode and remote `--repo`
+checks also create temporary clones, which are removed after the check.
+
+Docker is not a perfect sandbox. A container escape or kernel vulnerability
+could affect the host, and `--network on` permits commands to access the
+network. Image pulls also use the Docker daemon's network. For repositories you
+do not trust, use `--network off` to disable container networking, or run
+setup-doctor in a disposable virtual machine or isolated CI runner. Network-off
+mode can make dependency installation fail; these failures are reported as
+setup-step failures.
 
 ## Exit codes
 

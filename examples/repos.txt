@@ -1,0 +1,3 @@
+# Choose small, public Python repositories with an Installation or setup section.
+# Replace these placeholders with HTTPS Git URLs for repositories you want to test.
+# https://github.com/OWNER/SMALL-PUBLIC-PYTHON-REPO.git
