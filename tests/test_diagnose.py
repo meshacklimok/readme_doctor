@@ -97,6 +97,7 @@ def test_diagnoses_timeout_using_exit_status() -> None:
 
     assert result is not None
     assert result.title == "Command timed out"
+    assert result.confidence == "likely"
 
 
 def test_does_not_infer_timeout_from_output_text() -> None:
@@ -105,6 +106,24 @@ def test_does_not_infer_timeout_from_output_text() -> None:
 
 def test_returns_none_for_unknown_error() -> None:
     assert diagnose("setup", 9, "Unexpected failure while parsing a config file.") is None
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "output", "confidence"),
+    [
+        (1, "ModuleNotFoundError: No module named 'django'", "confirmed"),
+        (1, "Connection refused while connecting to the database", "likely"),
+    ],
+)
+def test_diagnosis_confidence_matches_rule_evidence(
+    exit_code: int,
+    output: str,
+    confidence: str,
+) -> None:
+    result = diagnose("python manage.py check", exit_code, output)
+
+    assert result is not None
+    assert result.confidence == confidence
 
 
 @pytest.mark.parametrize(

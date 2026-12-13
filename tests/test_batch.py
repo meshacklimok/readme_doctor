@@ -9,7 +9,8 @@ from typer.testing import CliRunner
 
 from setup_doctor import batch
 from setup_doctor.cli import app
-from setup_doctor.runner import RunResult
+from setup_doctor.diagnose import diagnose
+from setup_doctor.runner import RunResult, StepResult
 
 
 def _repos_file(tmp_path: Path, *lines: str) -> Path:
@@ -310,6 +311,20 @@ def test_markdown_batch_table_contains_requested_columns_and_summary() -> None:
     markdown = batch.render_markdown(payload)
 
     assert "| Repo | Network policy | Detected image | Commands found |" in markdown
-    assert "| 2. pip install bad | No known fix yet | 12.50 |" in markdown
+    assert "| 2. pip install bad | No known fix yet | - | 12.50 |" in markdown
     assert "Broke at a README step: 1" in markdown
     assert "unknown failure" in markdown
+
+
+def test_batch_reports_diagnosis_confidence() -> None:
+    step = StepResult(
+        command="python -c 'import django'",
+        status="FAIL",
+        diagnosis=diagnose(
+            "python -c 'import django'",
+            1,
+            "ModuleNotFoundError: No module named 'django'",
+        ),
+    )
+
+    assert batch._first_failure_confidence([step]) == "confirmed"

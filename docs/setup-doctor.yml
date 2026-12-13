@@ -14,3 +14,5 @@ jobs:
       - uses: meshacklimok/readme_doctor@v1
         with:
           readme: README.md
+          # For monorepos, uncomment to isolate each component.
+          # per-component: true

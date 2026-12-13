@@ -110,6 +110,9 @@ class StepResult:
     passed_with_placeholders: bool = False
     used_placeholder_variables: bool = False
     probed_variables: list[str] = field(default_factory=list)
+    component: Optional[str] = None
+    component_type: Optional[str] = None
+    working_directory: Optional[str] = None
 
 
 @dataclass
@@ -1061,6 +1064,7 @@ def _timeout_diagnosis(
                 f"Rerun with a larger {timeout_option} value, for example "
                 f"{timeout_option} 600."
             ),
+            confidence="likely",
         )
     return Diagnosis(
         title="Timed out with no output (the command may be waiting for input or stuck)",
@@ -1069,6 +1073,7 @@ def _timeout_diagnosis(
             "or stuck."
         ),
         fix="Check whether the command needs input or is stuck, then retry.",
+        confidence="hypothesis",
     )
 
 
@@ -1130,7 +1135,7 @@ def _report_failure(
     if diagnosis is None:
         typer.echo("No known fix yet")
     else:
-        typer.echo(f"Problem: {diagnosis.title}")
+        typer.echo(f"Cause ({diagnosis.confidence}): {diagnosis.title}")
         typer.echo(f"Why: {diagnosis.explanation}")
         typer.echo(f"Try: {diagnosis.fix}")
     typer.echo("Last 20 lines of output:")
@@ -1171,6 +1176,7 @@ def _missing_repo_cd_diagnosis(
             "folder in the repo. The README may assume a different folder layout."
         ),
         fix="Check the repository layout and update the README's cd command.",
+        confidence="confirmed",
     )
 
 
@@ -1339,6 +1345,10 @@ def write_report(
     network_policy: str = "on",
     work_size_mb: int = _DEFAULT_WORK_SIZE_MB,
     work_size_enforcement: str = "not-applied",
+    components: Optional[list[dict[str, object]]] = None,
+    component_results: Optional[list[dict[str, object]]] = None,
+    component_suggestions: Optional[list[str]] = None,
+    verdict_override: Optional[str] = None,
 ) -> None:
     secrets = secrets or []
     probed_variables = probed_variables or []
@@ -1369,6 +1379,26 @@ def write_report(
                 "",
             ]
         )
+    if components:
+        report_lines.extend(["## Detected components", ""])
+        for component in components:
+            report_lines.append(
+                f"- `{component['path']}` ({component['type']})"
+                + (
+                    f" — image `{component['image']}`"
+                    if component.get("image")
+                    else ""
+                )
+            )
+        report_lines.append("")
+    if component_results:
+        report_lines.extend(["## Component verdicts", ""])
+        for component_result in component_results:
+            report_lines.append(
+                f"- `{component_result['path']}` "
+                f"({component_result['type']}): {component_result['verdict']}"
+            )
+        report_lines.append("")
     for index, step in enumerate(steps, start=1):
         labels = []
         if step.is_prerequisite:
@@ -1377,6 +1407,8 @@ def write_report(
             labels.append("ran despite earlier failure")
         if step.used_placeholder_variables:
             labels.append("with placeholder variables")
+        if step.component is not None:
+            labels.append(f"component: {step.component} ({step.component_type})")
         label = " " + " ".join(f"({item})" for item in labels) if labels else ""
         report_lines.extend(
             [
@@ -1400,7 +1432,7 @@ def write_report(
         if step.diagnosis is not None:
             report_lines.extend(
                 [
-                    f"- Problem: {step.diagnosis.title}",
+                    f"- Cause ({step.diagnosis.confidence}): {step.diagnosis.title}",
                     f"- Why: {step.diagnosis.explanation}",
                     f"- Try: {step.diagnosis.fix}",
                     "",
@@ -1437,10 +1469,13 @@ def write_report(
         ]
     )
     report_lines.append(
-        f"Verdict: {_verdict(steps, found_outside_section, run_completed)}"
+        f"Verdict: {verdict_override or _verdict(steps, found_outside_section, run_completed)}"
     )
 
     improvements = _readme_improvements(steps, node_engine=node_engine)
+    for suggestion in component_suggestions or []:
+        if suggestion not in improvements:
+            improvements.append(suggestion)
     if improvements:
         report_lines.extend(["", "## What to fix in your README", ""])
         report_lines.extend(f"- {item}" for item in improvements)
@@ -1487,6 +1522,10 @@ def run_commands(
     project_root: Optional[Path] = None,
     network_policy: str = "on",
     work_size_mb: int = _DEFAULT_WORK_SIZE_MB,
+    component_mode: bool = False,
+    components: Optional[list[dict[str, object]]] = None,
+    component_results: Optional[list[dict[str, object]]] = None,
+    component_suggestions: Optional[list[str]] = None,
 ) -> RunResult:
     """Run commands sequentially in one resource-limited container."""
     try:
@@ -1522,7 +1561,10 @@ def run_commands(
     work_size_enforcement = "not-applied"
 
     for step in steps:
-        if step.status.startswith("SKIPPED"):
+        if (
+            step.status.startswith("SKIPPED")
+            and step.status != "SKIPPED (other component)"
+        ):
             typer.echo(
                 f"[{step.status}] {_mask_secrets(step.command, secrets)}"
             )
@@ -1541,6 +1583,9 @@ def run_commands(
                 network_policy=active_network_policy.value,
                 work_size_mb=work_size_mb,
                 work_size_enforcement=work_size_enforcement,
+                components=components,
+                component_results=component_results,
+                component_suggestions=component_suggestions,
             )
         return RunResult(steps=steps, completed=True)
 
@@ -1793,8 +1838,22 @@ def run_commands(
                 try:
                     if result is None or result.exit_code == 0:
                         _check_work_directory_limit(container, work_size_mb)
+                        command_to_run = step.command
+                        if component_mode and step.working_directory is not None:
+                            directory = posixpath.normpath(
+                                f"/work/{step.working_directory}"
+                            )
+                            if directory != "/work" and not directory.startswith(
+                                "/work/"
+                            ):
+                                raise DockerExecutionError(
+                                    "Component working directory escaped /work."
+                                )
+                            command_to_run = (
+                                f"cd {shlex.quote(directory)} && {step.command}"
+                            )
                         result = active_shell.run(
-                            step.command,
+                            command_to_run,
                             timeout_seconds=effective_timeout,
                             timeout_kind=timeout_kind,
                             progress_callback=update_progress,
@@ -2055,6 +2114,9 @@ def run_commands(
                 network_policy=active_network_policy.value,
                 work_size_mb=work_size_mb,
                 work_size_enforcement=work_size_enforcement,
+                components=components,
+                component_results=component_results,
+                component_suggestions=component_suggestions,
             )
     if probed_variables:
         typer.echo(

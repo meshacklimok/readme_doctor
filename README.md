@@ -6,7 +6,8 @@ setup-doctor finds setup commands in a README and checks them in a disposable Do
 
 Installation instructions can go stale without anyone noticing. setup-doctor
 extracts shell commands from common setup sections, runs them in order in one
-container, and reports failures with rule-based diagnoses. It does
+container by default, and reports failures with rule-based diagnoses and
+confidence labels. It does
 not use AI or send commands to a remote analysis service.
 
 Docker must be installed and running. Commands run inside the container, not on
@@ -30,10 +31,10 @@ setup-doctor run README.md --repo . --yes
 
 Without `--image`, setup-doctor checks `.python-version`, `runtime.txt`,
 `pyproject.toml`, `Pipfile`, and a root Node `package.json` when the project has
-no Python files. For the optional Node prerequisite, it also searches for
-`package.json` up to two directory levels deep and checks whether README commands
-start with npm, npx, yarn, or pnpm. It prints the selected image and the metadata
-behind that choice. Use `--image` to override it.
+no Python files. It detects manifest-bearing components up to three directory
+levels deep, ignoring generated and dependency directories. It prints their
+type and path in the plan and attributes matching README steps. Use `--image` to
+override the selected image.
 
 To install a local checkout for development, run `pipx install .` from the
 repository root. The CLI is also available with `pip install .`.
@@ -46,12 +47,15 @@ report:
 ```text
 [FAIL] pip install package-that-does-not-exist (0.42s)
 Exit code: 1
-Problem: No compatible package version was found
+Cause (likely): No compatible package version was found
 Why: pip could not find a release matching the requested package and environment.
 Try: Check the package name and version, and confirm the Python version is supported.
 ```
 
-Suggested fixes are informational and are never run automatically.
+Confidence labels distinguish direct evidence (`confirmed`), a matching pattern
+with plausible alternatives (`likely`), and an indirect explanation
+(`hypothesis`). Suggested fixes are informational and are never run
+automatically.
 
 ## Reports and CI
 
@@ -77,6 +81,8 @@ steps:
   - uses: meshacklimok/readme_doctor@v1
     with:
       readme: README.md
+      # Optional: run detected components in separate containers.
+      per-component: false
 ```
 
 The action installs setup-doctor, runs the README checks, uploads the Markdown
@@ -232,6 +238,9 @@ Useful options:
 - `--no-prereqs`: omit the optional Node.js/npm prerequisite step.
 - `--network on|off`: select container networking (`on` by default).
 - `--work-size-mb N`: set the `/work` size limit in MiB (default: 2048).
+- `--per-component`: run each detected component in its own container, using
+  the image selected from that component's metadata. README steps that do not
+  map to a component run once in a separate repository-root container.
 - `setup-doctor batch repos.txt --yes-run-untrusted`: test public repositories
   sequentially and write Markdown and JSON batch reports; supports `--network`.
 - `setup-doctor clean`: remove setup-doctor containers and named cache volumes.
@@ -239,6 +248,30 @@ Useful options:
 Run verdicts are `README steps passed`, `README breaks at step N`, or
 `Setup incomplete: environment or prerequisite problem`. Missing runtimes such
 as Node.js are reported as environment problems, not README failures.
+
+## Monorepos and diagnosis confidence
+
+The plan lists components found from `pyproject.toml`, `requirements.txt`,
+`setup.py`, `package.json`, `go.mod`, `Cargo.toml`, `pom.xml`, `build.gradle`,
+and `composer.json`, up to three directory levels below the repository root.
+`node_modules`, `.venv`, `vendor`, `dist`, and `build` are ignored. Steps after
+a `cd` into a component are attributed to that component; common dependency
+install commands can also identify a component from their manifest path.
+Components without an attributed README step add a README suggestion.
+
+By default, components and step labels are informational and all commands still
+run in the existing single container. `--per-component` opts into sequential,
+separate containers and per-component images (for example, Python for a Django
+backend and Node for a React frontend). The output includes an independent
+verdict for each component and a combined verdict such as `2 of 3 components
+passed`. Unattributed README steps run once in a separate root container.
+Components with no mapped setup steps are not run and are reported as such.
+Each container retains the same safety limits and cleanup behavior.
+
+Every diagnosis includes confidence in the CLI, Markdown report, and JSON.
+For example, `No module named X` is confirmed by the output, while a timeout
+without recent output is a hypothesis; explanations at lower confidence are
+not presented as established causes.
 
 ## Threat model
 

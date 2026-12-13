@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
 
+from setup_doctor.diagnose import DiagnosisConfidence
 from setup_doctor.extract import extract_commands_with_fallback
 from setup_doctor.image import (
     choose_image,
@@ -71,6 +72,7 @@ class BatchRepoResult:
     diagnosis_title: str
     total_duration: float
     network_policy: str = "on"
+    diagnosis_confidence: Optional[DiagnosisConfidence] = None
     skip_reason: Optional[str] = None
     tool_error: Optional[str] = None
 
@@ -194,6 +196,20 @@ def _first_failure(
     return None, "No known fix yet"
 
 
+def _first_failure_confidence(
+    steps: list[StepResult],
+) -> Optional[DiagnosisConfidence]:
+    return next(
+        (
+            step.diagnosis.confidence
+            for step in steps
+            if step.status in {"FAIL", "timeout", "environment"}
+            and step.diagnosis is not None
+        ),
+        None,
+    )
+
+
 def _unknown_errors(
     repo: str,
     steps: list[StepResult],
@@ -254,6 +270,7 @@ def _result_from_steps(
             diagnosis_title=diagnosis_title,
             total_duration=duration,
             network_policy=network_policy,
+            diagnosis_confidence=_first_failure_confidence(state.steps),
         ),
         _unknown_errors(repo, state.steps, local_root),
     )
@@ -286,6 +303,7 @@ def _tool_error_result(
         diagnosis_title=diagnosis_title,
         total_duration=duration,
         network_policy=network_policy,
+        diagnosis_confidence=_first_failure_confidence(state.steps),
         tool_error=sanitize_text(error, local_root),
     )
 
@@ -470,6 +488,7 @@ def render_markdown(payload: dict[str, object]) -> str:
         "Verdict",
         "First failing step",
         "Diagnosis title",
+        "Confidence",
         "Total duration (s)",
         "Details",
     ]
@@ -494,6 +513,7 @@ def render_markdown(payload: dict[str, object]) -> str:
             row["verdict"],
             row["first_failing_step"],
             row["diagnosis_title"],
+            row["diagnosis_confidence"],
             f"{row['total_duration']:.2f}",
             details,
         ]

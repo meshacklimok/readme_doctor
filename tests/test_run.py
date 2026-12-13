@@ -379,8 +379,35 @@ def test_network_off_explains_network_dependent_command_failure(
 
     assert result.exit_code == 1
     assert payload["steps"][0]["diagnosis"]["title"] == "Network or DNS failure"
+    assert payload["steps"][0]["diagnosis"]["confidence"] == "likely"
     assert payload["network_policy"] == "off"
     assert "cannot access the network" in result.stderr
+
+
+def test_component_execution_starts_each_step_in_its_attributed_directory(
+    monkeypatch,
+) -> None:
+    container = FakeContainer([_result(0, b"hello\n")])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    steps = [
+        runner.StepResult(
+            command="echo hello",
+            working_directory="backend",
+            component="backend",
+            component_type="Python",
+        )
+    ]
+
+    result = runner.run_commands(
+        ["echo hello"],
+        image="python:3.12-slim",
+        step_results=steps,
+        component_mode=True,
+    )
+
+    assert result.completed
+    assert container.commands[0].startswith("cd /work/backend && echo hello")
 
 
 def test_work_size_monitor_stops_run_when_storage_quota_is_unavailable(
@@ -437,6 +464,8 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
     assert set(payload) == {
         "image",
         "network_policy",
+        "components",
+        "component_results",
         "environment_variables",
         "probed_environment_variables",
         "probe_env_example",
@@ -459,6 +488,7 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
         "passed_with_placeholders",
         "used_placeholder_variables",
         "probed_variables",
+        "component",
         "diagnosis",
     }
     assert step["command"] == "echo hello"
@@ -478,6 +508,8 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
         "environment": 0,
         "skipped": 0,
         "not_run": 0,
+        "components_passed": 0,
+        "components_total": 0,
     }
     assert payload["verdict"] == "README steps passed"
 
@@ -634,6 +666,8 @@ def test_json_no_commands_returns_exit_code_two(tmp_path) -> None:
         "environment": 0,
         "skipped": 0,
         "not_run": 0,
+        "components_passed": 0,
+        "components_total": 0,
     }
     assert payload["verdict"].startswith("No setup commands found.")
 
@@ -684,7 +718,7 @@ def test_run_writes_markdown_report_with_statuses_and_failure_details(
     assert "## Step 1: PASS" in report
     assert "## Step 2: FAIL" in report
     assert "## Step 3: Not run (blocked by step 2)" in report
-    assert "Problem: No compatible package version was found" in report
+    assert "Cause (likely): No compatible package version was found" in report
     assert "- Passed: 1" in report
     assert "- Failed: 1" in report
     assert "Verdict: README breaks at step 2" in report
@@ -923,7 +957,7 @@ def test_run_reports_timeout_and_stops(tmp_path, monkeypatch) -> None:
     assert result.exit_code == 1
     assert "timed out after 0.01 seconds" in result.stdout
     assert "[TIMEOUT] slow-command" in result.stdout
-    assert "Problem: Timed out with no output" in result.stdout
+    assert "Cause (hypothesis): Timed out with no output" in result.stdout
     assert "Verdict: README breaks at step 1" in result.stdout
     assert "Exit code: 124" in result.stdout
     assert len(container.commands) == 1
@@ -955,12 +989,19 @@ def test_timeout_while_output_is_changing_suggests_a_larger_timeout(
 
     report = report_path.read_text(encoding="utf-8")
     assert result.exit_code == 1
-    assert "Problem: Timed out while still working" in result.stdout
+    assert "Cause (likely): Timed out while still working" in result.stdout
     assert "Try: Rerun with a larger --timeout value" in result.stdout
     assert "Downloading package 80%" in result.stdout
     assert "Downloading package 25%" not in result.stdout
     assert "## Step 1: timeout" in report
     assert "Verdict: README breaks at step 1" in report
+
+
+def test_silent_timeout_is_labeled_as_a_hypothesis() -> None:
+    diagnosis = runner._timeout_diagnosis(None, "command")
+
+    assert diagnosis.confidence == "hypothesis"
+    assert "may be waiting" in diagnosis.explanation
 
 
 def test_total_timeout_is_reported_in_json_and_shown_in_command_header(
@@ -1080,7 +1121,10 @@ def test_missing_environment_failure_suggests_readme_updates(
     report = report_path.read_text(encoding="utf-8")
 
     assert result.exit_code == 1
-    assert "Problem: Required environment variable SECRET_KEY is missing" in result.stdout
+    assert (
+        "Cause (confirmed): Required environment variable SECRET_KEY is missing"
+        in result.stdout
+    )
     assert "What to fix in your README:" in result.output
     assert (
         "- Document these variables and add an .env.example: SECRET_KEY" in report
@@ -1826,7 +1870,7 @@ def test_git_clone_runs_in_container_without_repo_and_diagnoses_missing_git(
     assert result.exit_code == 1
     assert container.commands[0].startswith("git clone https://example.com/project.git")
     assert "SKIPPED (repo already provided)" not in result.stdout
-    assert "Problem: Git is not installed" in result.stdout
+    assert "Cause (confirmed): Git is not installed" in result.stdout
 
 
 def test_cd_missing_folder_runs_and_fails_without_repo(tmp_path, monkeypatch) -> None:

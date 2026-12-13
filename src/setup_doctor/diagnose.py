@@ -4,7 +4,10 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Pattern
+from typing import Literal, Optional, Pattern
+
+
+DiagnosisConfidence = Literal["confirmed", "likely", "hypothesis"]
 
 
 @dataclass(frozen=True)
@@ -14,6 +17,7 @@ class Diagnosis:
     title: str
     explanation: str
     fix: str
+    confidence: DiagnosisConfidence
     readme_suggestion: Optional[str] = None
 
 
@@ -23,6 +27,7 @@ class _Rule:
     title: str
     explanation: str
     fix: str
+    confidence: DiagnosisConfidence
     exit_codes: tuple[int, ...] = ()
 
 
@@ -32,6 +37,7 @@ _RULES = [
         "Command timed out",
         "The command did not finish within the five-minute per-command limit.",
         "Check whether the command is waiting on input or taking too long, then retry.",
+        confidence="likely",
         exit_codes=(124,),
     ),
     _Rule(
@@ -39,6 +45,7 @@ _RULES = [
         "PostgreSQL development files are missing",
         "This package needs PostgreSQL client headers to build its Python bindings.",
         "Install the PostgreSQL development package: apt-get install libpq-dev",
+        confidence="confirmed",
     ),
     _Rule(
         re.compile(
@@ -51,12 +58,14 @@ _RULES = [
         "A native extension needs the Python headers and a C compiler to build.",
         "Install the build tools and Python headers: "
         "apt-get install build-essential python3-dev",
+        confidence="confirmed",
     ),
     _Rule(
         re.compile(r"\bpip(?:3)?\s*:\s*(?:command )?not found\b", re.IGNORECASE),
         "pip is not installed",
         "The container does not have the pip command available.",
         "Install pip for the active Python: python -m ensurepip --upgrade",
+        confidence="confirmed",
     ),
     _Rule(
         re.compile(
@@ -66,12 +75,14 @@ _RULES = [
         "Python is not installed",
         "The container does not have the Python command available.",
         "Use an image that includes Python 3, such as python:3.12-slim.",
+        confidence="confirmed",
     ),
     _Rule(
         re.compile(r"\bgit\s*:\s*(?:command )?not found\b", re.IGNORECASE),
         "Git is not installed",
         "The setup command needs Git, but it is not available in the container.",
         "Install Git in the container: apt-get update && apt-get install -y git",
+        confidence="confirmed",
     ),
     _Rule(
         re.compile(
@@ -82,6 +93,7 @@ _RULES = [
         "Python version is too old",
         "The package's supported Python versions do not include this container's Python.",
         "Use a Python image with a version supported by the package.",
+        confidence="confirmed",
     ),
     _Rule(
         re.compile(
@@ -91,6 +103,7 @@ _RULES = [
         "No compatible package version was found",
         "pip could not find a release matching the requested package and environment.",
         "Check the package name and version, and confirm the Python version is supported.",
+        confidence="likely",
     ),
     _Rule(
         re.compile(
@@ -102,6 +115,7 @@ _RULES = [
         "Network or DNS failure",
         "The container could not reach the package host to download a dependency.",
         "Check the network and DNS configuration, then retry the command.",
+        confidence="likely",
     ),
     _Rule(
         re.compile(
@@ -114,18 +128,21 @@ _RULES = [
         "Database connection failed",
         "The application could not reach its database or the configured database is unavailable.",
         "Start the database service and verify the application's database connection settings.",
+        confidence="likely",
     ),
     _Rule(
         re.compile(r"\bPermission denied\b", re.IGNORECASE),
         "Permission denied",
         "The command cannot read or write one of the files or directories it needs.",
         "Use a writable location or adjust access to the affected path.",
+        confidence="confirmed",
     ),
     _Rule(
         re.compile(r"externally-managed-environment", re.IGNORECASE),
         "Python environment is externally managed",
         "The system Python environment blocks direct package installation.",
         "Create and use a virtual environment: python -m venv .venv",
+        confidence="confirmed",
     ),
 ]
 
@@ -449,11 +466,13 @@ def diagnose(
                     f"Pass it with --env {variable}=<value> for testing, and add it "
                     "to the README (and an .env.example)."
                 ),
+                confidence="confirmed",
             )
         return Diagnosis(
             "Required environment variable is missing",
             "The application expects a configuration value that was not provided.",
             "Configure the required variable in the application's environment or settings.",
+            confidence="likely",
         )
 
     if exit_code not in {0, 124}:
@@ -470,6 +489,7 @@ def diagnose(
                     f"Use an image that includes {runtime}, or add it as a documented "
                     "container prerequisite."
                 ),
+                confidence="confirmed",
             )
 
     if exit_code not in {0, 124}:
@@ -486,6 +506,7 @@ def diagnose(
                     "A Python dependency is missing",
                     f"The command tried to import {import_root}, but it is not installed.",
                     message,
+                    confidence="confirmed",
                 )
 
             if project_root is not None and project_root.is_dir():
@@ -498,6 +519,7 @@ def diagnose(
                     "A Python dependency is missing",
                     explanation,
                     suggestion,
+                    confidence="confirmed",
                     readme_suggestion=suggestion,
                 )
             return Diagnosis(
@@ -505,17 +527,28 @@ def diagnose(
                 f"The command tried to import {import_root}, but its PyPI package "
                 f"{package} is not installed.",
                 f"Install its PyPI package with: python -m pip install {package}",
+                confidence="confirmed",
             )
 
     for rule in _RULES:
         if rule.exit_codes:
             if exit_code not in rule.exit_codes:
                 continue
-            return Diagnosis(rule.title, rule.explanation, rule.fix)
+            return Diagnosis(
+                rule.title,
+                rule.explanation,
+                rule.fix,
+                confidence=rule.confidence,
+            )
 
         match = rule.pattern.search(output)
         if match is None:
             continue
 
-        return Diagnosis(rule.title, rule.explanation, rule.fix)
+        return Diagnosis(
+            rule.title,
+            rule.explanation,
+            rule.fix,
+            confidence=rule.confidence,
+        )
     return None

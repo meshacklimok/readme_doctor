@@ -2,6 +2,8 @@
 
 import json
 import re
+from copy import deepcopy
+from dataclasses import fields
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -10,6 +12,11 @@ from typing import Optional
 import typer
 
 from setup_doctor.batch import read_repository_urls, render_markdown, run_batch
+from setup_doctor.components import (
+    Component,
+    attribute_commands,
+    detect_components,
+)
 from setup_doctor.extract import extract_commands_with_fallback
 from setup_doctor.image import (
     choose_image,
@@ -112,6 +119,10 @@ def _result_payload(
     node_version_warning: Optional[str] = None,
     node_engine: Optional[str] = None,
     network_policy: str = "on",
+    components: Optional[list[dict[str, object]]] = None,
+    component_results: Optional[list[dict[str, object]]] = None,
+    component_suggestions: Optional[list[str]] = None,
+    verdict_override: Optional[str] = None,
 ) -> dict[str, object]:
     secrets = secrets or []
     probed_variables = probed_variables or []
@@ -130,9 +141,29 @@ def _result_payload(
         suffix = " " + " ".join(f"({item})" for item in labels) if labels else ""
         return f"{step.status}{suffix}"
 
+    improvements = _readme_improvements(steps, node_engine=node_engine)
+    improvements.extend(
+        suggestion
+        for suggestion in component_suggestions or []
+        if suggestion not in improvements
+    )
+    component_summary = {
+        "passed": sum(
+            item.get("verdict") == "README steps passed"
+            for item in component_results or []
+            if item.get("type") != "Repository root"
+        ),
+        "total": sum(
+            item.get("type") != "Repository root"
+            for item in component_results or []
+        ),
+    }
+
     return {
         "image": image,
         "network_policy": network_policy,
+        "components": components or [],
+        "component_results": component_results or [],
         "environment_variables": environment_names or [],
         "probed_environment_variables": probed_variables,
         "probe_env_example": _probe_env_example(probed_variables),
@@ -152,11 +183,17 @@ def _result_payload(
                 "passed_with_placeholders": step.passed_with_placeholders,
                 "used_placeholder_variables": step.used_placeholder_variables,
                 "probed_variables": step.probed_variables,
+                "component": (
+                    {"path": step.component, "type": step.component_type}
+                    if step.component is not None
+                    else None
+                ),
                 "diagnosis": (
                     {
                         "title": step.diagnosis.title,
                         "explanation": step.diagnosis.explanation,
                         "fix": step.diagnosis.fix,
+                        "confidence": step.diagnosis.confidence,
                     }
                     if step.diagnosis is not None
                     else None
@@ -170,12 +207,11 @@ def _result_payload(
             "environment": sum(step.status == "environment" for step in steps),
             "skipped": sum(step.status.startswith("SKIPPED") for step in steps),
             "not_run": sum(step.status.startswith("Not run") for step in steps),
+            "components_passed": component_summary["passed"],
+            "components_total": component_summary["total"],
         },
-        "verdict": verdict,
-        "what_to_fix_in_readme": _readme_improvements(
-            steps,
-            node_engine=node_engine,
-        ),
+        "verdict": verdict_override or verdict,
+        "what_to_fix_in_readme": improvements,
     }
 
 
@@ -202,6 +238,218 @@ def _exit_code(
     ):
         return 2
     return 0
+
+
+def _run_per_component(
+    *,
+    components: list[Component],
+    steps: list[StepResult],
+    project_root: Path,
+    image_override: Optional[str],
+    root_image: str,
+    repo: Optional[str],
+    run_servers: bool,
+    allow_unsafe: bool,
+    timeout: float,
+    total_timeout: Optional[float],
+    cache: bool,
+    environment: dict[str, str],
+    keep_going: bool,
+    env_file: Optional[Path],
+    probe_env: bool,
+    no_prereqs: bool,
+    network: str,
+    work_size_mb: int,
+    found_outside_section: bool,
+) -> tuple[RunResult, list[dict[str, object]], str]:
+    """Run each detected project and unattributed root steps sequentially."""
+    partitions: list[tuple[Optional[Component], list[StepResult]]] = [
+        (
+            component,
+            [
+                step
+                for step in steps
+                if step.component == component.path and not step.is_prerequisite
+            ],
+        )
+        for component in components
+    ]
+    root_steps = [
+        step
+        for step in steps
+        if step.component is None and not step.is_prerequisite
+    ]
+    if root_steps:
+        partitions.append((None, root_steps))
+    if not components and not root_steps:
+        partitions.append((None, [step for step in steps if not step.is_prerequisite]))
+
+    results: list[dict[str, object]] = []
+    completed = True
+    probed_variables: list[str] = []
+    node_warnings: list[str] = []
+    for component, component_steps in partitions:
+        component_root = (
+            project_root
+            if component is None or component.path == "."
+            else project_root / component.path
+        )
+        if image_override is not None:
+            component_image = image_override
+        elif component is not None:
+            component_image = choose_image(component_root)[0]
+        else:
+            component_image = root_image
+        title = (
+            "Repository root (unattributed)"
+            if component is None
+            else component.path
+        )
+        if not component_steps:
+            results.append(
+                {
+                    "path": title,
+                    "type": "Repository root" if component is None else component.type,
+                    "image": component_image,
+                    "verdict": "No README setup steps",
+                    "passed": 0,
+                    "failed": 0,
+                    "environment": 0,
+                    "skipped": 0,
+                }
+            )
+            continue
+
+        selected_ids = {id(step) for step in component_steps}
+        selected_indexes = {
+            index
+            for index, step in enumerate(steps)
+            if id(step) in selected_ids
+        }
+        selected_steps = deepcopy(steps)
+        for index, step in enumerate(selected_steps):
+            if index not in selected_indexes:
+                step.status = "SKIPPED (other component)"
+        selected_commands = [step.command for step in selected_steps]
+        component_commands = [step.command for step in component_steps]
+        node_engine = node_engine_requirement(component_root)
+        if (
+            component is not None
+            and component.type == "Node"
+            and not no_prereqs
+            and needs_node_prerequisite(
+                component_root,
+                component_image,
+                component_commands,
+            )
+        ):
+            prerequisite = StepResult(
+                command=(
+                    "apt-get update && apt-get install -y "
+                    "--no-install-recommends nodejs npm"
+                ),
+                is_prerequisite=True,
+                component=component.path,
+                component_type=component.type,
+                working_directory=component.path,
+            )
+            selected_steps.insert(0, prerequisite)
+            selected_commands.insert(0, prerequisite.command)
+
+        run_result = run_commands(
+            selected_commands,
+            image=component_image,
+            repo=repo,
+            run_servers=run_servers,
+            found_outside_section=found_outside_section,
+            step_results=selected_steps,
+            allow_unsafe=allow_unsafe,
+            timeout_seconds=timeout,
+            total_timeout=total_timeout,
+            cache=cache,
+            environment=environment,
+            keep_going=keep_going,
+            env_file_path=env_file,
+            probe_env=probe_env,
+            node_engine=node_engine,
+            project_root=component_root,
+            network_policy=network,
+            work_size_mb=work_size_mb,
+            component_mode=True,
+        )
+        result_offset = len(selected_steps) - len(steps)
+        for index in selected_indexes:
+            original_step = steps[index]
+            executed_step = run_result.steps[index + result_offset]
+            for step_field in fields(StepResult):
+                setattr(
+                    original_step,
+                    step_field.name,
+                    getattr(executed_step, step_field.name),
+                )
+        completed = completed and run_result.completed
+        probed_variables.extend(
+            name
+            for name in run_result.probed_variables
+            if name not in probed_variables
+        )
+        if (
+            run_result.node_version_warning is not None
+            and run_result.node_version_warning not in node_warnings
+        ):
+            node_warnings.append(run_result.node_version_warning)
+        failed = sum(step.status in {"FAIL", "timeout"} for step in component_steps)
+        passed = sum(step.status == "PASS" for step in component_steps)
+        environment_count = sum(
+            step.status == "environment" for step in component_steps
+        )
+        skipped = sum(
+            step.status.startswith("SKIPPED") for step in component_steps
+        )
+        component_verdict = (
+            _verdict(component_steps, found_outside_section, run_result.completed)
+            if any(step.status != "Not run" for step in component_steps)
+            else "No README setup steps"
+        )
+        results.append(
+            {
+                "path": title,
+                "type": "Repository root" if component is None else component.type,
+                "image": component_image,
+                "verdict": component_verdict,
+                "passed": passed,
+                "failed": failed,
+                "environment": environment_count,
+                "skipped": skipped,
+            }
+        )
+
+    component_results = [
+        item for item in results if item["type"] != "Repository root"
+    ]
+    if components:
+        passed_components = sum(
+            item["verdict"] == "README steps passed" for item in component_results
+        )
+        combined = f"{passed_components} of {len(components)} components passed"
+        root_result = next(
+            (item for item in results if item["type"] == "Repository root"),
+            None,
+        )
+        if root_result is not None and root_result["verdict"] != "README steps passed":
+            combined += "; repository-root steps did not pass"
+    else:
+        combined = results[0]["verdict"] if results else "No README setup steps"
+    return (
+        RunResult(
+            steps=steps,
+            completed=completed,
+            probed_variables=probed_variables,
+            node_version_warning="; ".join(node_warnings) if node_warnings else None,
+        ),
+        results,
+        combined,
+    )
 
 
 def _write_json(payload: dict[str, object], output: Optional[Path]) -> None:
@@ -241,6 +489,9 @@ def _print_summary(
     run_completed: bool = True,
     node_version_warning: Optional[str] = None,
     node_engine: Optional[str] = None,
+    component_suggestions: Optional[list[str]] = None,
+    component_results: Optional[list[dict[str, object]]] = None,
+    verdict_override: Optional[str] = None,
 ) -> None:
     passed = sum(step.status == "PASS" for step in steps)
     failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
@@ -252,8 +503,21 @@ def _print_summary(
     )
     if node_version_warning is not None:
         typer.echo(f"Runtime warning: {node_version_warning}")
-    typer.echo(f"Verdict: {_verdict(steps, found_outside_section, run_completed)}")
+    if component_results:
+        typer.echo("Component verdicts:")
+        for result in component_results:
+            typer.echo(
+                f"- {result['path']} ({result['type']}): {result['verdict']}"
+            )
+    typer.echo(
+        f"Verdict: {verdict_override or _verdict(steps, found_outside_section, run_completed)}"
+    )
     improvements = _readme_improvements(steps, node_engine=node_engine)
+    improvements.extend(
+        suggestion
+        for suggestion in component_suggestions or []
+        if suggestion not in improvements
+    )
     if improvements:
         typer.echo("What to fix in your README:")
         for improvement in improvements:
@@ -280,6 +544,7 @@ def run(
     no_prereqs: bool = typer.Option(False, "--no-prereqs"),
     network: NetworkPolicy = typer.Option(NetworkPolicy.ON, "--network"),
     work_size_mb: int = typer.Option(2048, "--work-size-mb", min=1),
+    per_component: bool = typer.Option(False, "--per-component"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
     """Run extracted setup commands in a disposable Docker container."""
@@ -305,6 +570,7 @@ def run(
         path.read_text(encoding="utf-8")
     )
     project_root = path.parent
+    requested_image = image
     if repo is not None and not repo.startswith(("http://", "https://")):
         local_repo = Path(repo).expanduser()
         if local_repo.is_dir():
@@ -319,9 +585,39 @@ def run(
             not no_prereqs
             and needs_node_prerequisite(project_root, image, commands)
         )
+        components = detect_components(project_root)
+        attributions = attribute_commands(commands, components)
     except OSError as exc:
         typer.echo(f"Could not inspect project runtime metadata: {exc}", err=True)
         raise typer.Exit(code=2) from exc
+
+    component_coverage = {
+        attribution.component.path
+        for attribution in attributions
+        if attribution.component is not None
+    }
+    component_suggestions = [
+        f"Component {component.path} ({component.type}) has no setup steps in the README"
+        for component in components
+        if component.path not in component_coverage
+    ]
+    component_payloads: list[dict[str, object]] = [
+        {
+            "path": component.path,
+            "type": component.type,
+            "manifests": list(component.manifests),
+            "image": (
+                requested_image
+                if requested_image is not None
+                else choose_image(
+                    project_root
+                    if component.path == "."
+                    else project_root / component.path
+                )[0]
+            ),
+        }
+        for component in components
+    ]
 
     if not commands:
         report_error: Optional[OSError] = None
@@ -337,6 +633,8 @@ def run(
                     secrets=secrets,
                     network_policy=network.value,
                     work_size_mb=work_size_mb,
+                    components=component_payloads,
+                    component_suggestions=component_suggestions,
                 )
                 with report.open("a", encoding="utf-8") as report_file:
                     report_file.write(f"\n{_NO_COMMANDS_MESSAGE}\n")
@@ -355,6 +653,8 @@ def run(
                 environment_names=environment_names,
                 secrets=secrets,
                 network_policy=network.value,
+                components=component_payloads,
+                component_suggestions=component_suggestions,
             )
             try:
                 _write_json(payload, output)
@@ -388,7 +688,25 @@ def run(
         run_servers=run_servers,
         allow_unsafe=allow_unsafe,
     )
-    if add_node_prerequisite:
+    for step, attribution in zip(steps, attributions):
+        step.component = (
+            attribution.component.path if attribution.component is not None else None
+        )
+        step.component_type = (
+            attribution.component.type if attribution.component is not None else None
+        )
+        step.working_directory = attribution.working_directory
+    if components:
+        typer.echo("Detected components:", err=json_mode)
+        for component, details in zip(components, component_payloads):
+            image_note = (
+                f"; image: {details['image']}" if per_component else ""
+            )
+            typer.echo(
+                f"- {component.path} ({component.type}{image_note})",
+                err=json_mode,
+            )
+    if add_node_prerequisite and not per_component:
         steps.insert(
             0,
             StepResult(
@@ -426,6 +744,7 @@ def run(
         typer.echo(
             f"{index}. "
             f"{'[setup-doctor prerequisite] ' if step.is_prerequisite else ''}"
+            f"{f'[component: {step.component} ({step.component_type})] ' if step.component is not None else ''}"
             f"{_mask_secrets(command, secrets)}"
             f"{_mask_secrets(skip_note, secrets)}",
             err=json_mode,
@@ -445,6 +764,8 @@ def run(
                     node_engine=node_engine,
                     network_policy=network.value,
                     work_size_mb=work_size_mb,
+                    components=component_payloads,
+                    component_suggestions=component_suggestions,
                 )
             except OSError as exc:
                 typer.echo(
@@ -463,6 +784,8 @@ def run(
                         secrets=secrets,
                         node_engine=node_engine,
                         network_policy=network.value,
+                        components=component_payloads,
+                        component_suggestions=component_suggestions,
                     ),
                     output,
                 )
@@ -479,10 +802,62 @@ def run(
 
     progress = StringIO()
     run_result = RunResult(steps=steps, completed=False)
+    component_results: list[dict[str, object]] = []
+    verdict_override: Optional[str] = None
     error_message: Optional[str] = None
     docker_unavailable = False
     try:
-        if json_mode:
+        if per_component:
+            if json_mode:
+                with redirect_stdout(progress):
+                    run_result, component_results, verdict_override = (
+                        _run_per_component(
+                            components=components,
+                            steps=steps,
+                            project_root=project_root,
+                            image_override=requested_image,
+                            root_image=image,
+                            repo=repo,
+                            run_servers=run_servers,
+                            allow_unsafe=allow_unsafe,
+                            timeout=timeout,
+                            total_timeout=total_timeout,
+                            cache=cache,
+                            environment=environment,
+                            keep_going=keep_going,
+                            env_file=env_file,
+                            probe_env=probe_env,
+                            no_prereqs=no_prereqs,
+                            network=network.value,
+                            work_size_mb=work_size_mb,
+                            found_outside_section=found_outside_section,
+                        )
+                    )
+            else:
+                run_result, component_results, verdict_override = (
+                    _run_per_component(
+                        components=components,
+                        steps=steps,
+                        project_root=project_root,
+                        image_override=requested_image,
+                        root_image=image,
+                        repo=repo,
+                        run_servers=run_servers,
+                        allow_unsafe=allow_unsafe,
+                        timeout=timeout,
+                        total_timeout=total_timeout,
+                        cache=cache,
+                        environment=environment,
+                        keep_going=keep_going,
+                        env_file=env_file,
+                        probe_env=probe_env,
+                        no_prereqs=no_prereqs,
+                        network=network.value,
+                        work_size_mb=work_size_mb,
+                        found_outside_section=found_outside_section,
+                    )
+                )
+        elif json_mode:
             with redirect_stdout(progress):
                 run_result = run_commands(
                     commands,
@@ -504,6 +879,8 @@ def run(
                     project_root=project_root,
                     network_policy=network.value,
                     work_size_mb=work_size_mb,
+                    components=component_payloads,
+                    component_suggestions=component_suggestions,
                 )
         else:
             run_result = run_commands(
@@ -526,6 +903,8 @@ def run(
                 project_root=project_root,
                 network_policy=network.value,
                 work_size_mb=work_size_mb,
+                components=component_payloads,
+                component_suggestions=component_suggestions,
             )
         steps = run_result.steps
     except DockerUnavailableError as exc:
@@ -552,12 +931,41 @@ def run(
                     node_engine=node_engine,
                     network_policy=network.value,
                     work_size_mb=work_size_mb,
+                    components=component_payloads,
+                    component_results=component_results,
+                    component_suggestions=component_suggestions,
+                    verdict_override=verdict_override,
                 )
             except OSError as report_error:
                 error_message += (
                     " Could not write report: "
                     f"{_mask_secrets(str(report_error), secrets)}"
                 )
+
+    if per_component and report is not None:
+        try:
+            write_report(
+                report,
+                steps,
+                found_outside_section,
+                run_completed=run_result.completed,
+                image=image,
+                environment_names=environment_names,
+                secrets=secrets,
+                probed_variables=run_result.probed_variables,
+                node_version_warning=run_result.node_version_warning,
+                node_engine=node_engine,
+                network_policy=network.value,
+                work_size_mb=work_size_mb,
+                components=component_payloads,
+                component_results=component_results,
+                component_suggestions=component_suggestions,
+                verdict_override=verdict_override,
+            )
+        except OSError as exc:
+            error_message = (
+                f"Could not write report: {_mask_secrets(str(exc), secrets)}"
+            )
 
     if network == NetworkPolicy.OFF and any(
         step.status in {"FAIL", "timeout"} for step in steps
@@ -586,6 +994,10 @@ def run(
             node_version_warning=run_result.node_version_warning,
             node_engine=node_engine,
             network_policy=network.value,
+            components=component_payloads,
+            component_results=component_results,
+            component_suggestions=component_suggestions,
+            verdict_override=verdict_override,
         )
         exit_code = _exit_code(
             steps,
@@ -593,6 +1005,16 @@ def run(
             run_completed=run_result.completed,
             docker_unavailable=docker_unavailable,
         )
+        if (
+            per_component
+            and exit_code == 0
+            and any(
+                item["verdict"] == "No README setup steps"
+                for item in component_results
+                if item["type"] != "Repository root"
+            )
+        ):
+            exit_code = 2
         try:
             _write_json(payload, output)
         except OSError as exc:
@@ -619,12 +1041,25 @@ def run(
         run_completed=run_result.completed,
         node_version_warning=run_result.node_version_warning,
         node_engine=node_engine,
+        component_suggestions=component_suggestions,
+        component_results=component_results,
+        verdict_override=verdict_override,
     )
     exit_code = _exit_code(
         steps,
         found_outside_section=found_outside_section,
         run_completed=run_result.completed,
     )
+    if (
+        per_component
+        and exit_code == 0
+        and any(
+            item["verdict"] == "No README setup steps"
+            for item in component_results
+            if item["type"] != "Repository root"
+        )
+    ):
+        exit_code = 2
     if exit_code:
         raise typer.Exit(code=exit_code)
 
