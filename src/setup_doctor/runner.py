@@ -2,6 +2,7 @@
 
 import io
 import hashlib
+import math
 import os
 import posixpath
 import re
@@ -36,6 +37,11 @@ from setup_doctor.diagnose import (
 
 
 _COMMAND_TIMEOUT_SECONDS = 300
+_NODE_PREREQUISITE_TIMEOUT_SECONDS = 900
+_DOCKER_API_TIMEOUT_FLOOR_SECONDS = 60
+_DOCKER_API_TIMEOUT_GRACE_SECONDS = 10
+_NODE_POLL_API_TIMEOUT_SECONDS = 15
+_NODE_PROGRESS_INTERVAL_SECONDS = 5
 _OUTPUT_IDLE_TIMEOUT_SECONDS = 60
 _READ_POLL_SECONDS = 1.0
 _DEFAULT_WORK_SIZE_MB = 2048
@@ -155,6 +161,7 @@ class _NodeImagePreparation:
     image: Optional[str]
     output: str = ""
     cached: bool = False
+    tool_error: bool = False
 
 
 def is_long_running_command(command: str) -> bool:
@@ -513,6 +520,10 @@ class DockerExecutionError(RuntimeError):
     """Raised when Docker cannot create or run the setup container."""
 
 
+class DockerToolError(DockerExecutionError):
+    """Raised when Docker fails while communicating with a running container."""
+
+
 class ContainerPreparationError(DockerExecutionError):
     """Raised when the container cannot be prepared before README execution."""
 
@@ -604,8 +615,11 @@ def _work_directory_size_bytes(
             workdir="/",
             user="0",
         )
-    except docker.errors.DockerException as exc:
-        raise DockerExecutionError(
+    except (
+        docker.errors.DockerException,
+        requests.exceptions.RequestException,
+    ) as exc:
+        raise DockerToolError(
             f"Could not inspect /work size inside the container: {exc}"
         ) from exc
     if result.exit_code != 0:
@@ -742,13 +756,26 @@ def _node_cache_key(base_image: str) -> str:
     ).hexdigest()
 
 
+def _set_docker_api_timeout(
+    client: docker.DockerClient,
+    operation_timeout_seconds: float,
+) -> None:
+    client.api.timeout = max(
+        _DOCKER_API_TIMEOUT_FLOOR_SECONDS,
+        math.ceil(
+            operation_timeout_seconds + _DOCKER_API_TIMEOUT_GRACE_SECONDS
+        ),
+    )
+
+
 def _prepare_node_image(
     client: docker.DockerClient,
     base_image: str,
     cache: bool,
-    timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS,
+    timeout_seconds: float = _NODE_PREREQUISITE_TIMEOUT_SECONDS,
 ) -> _NodeImagePreparation:
     """Install Node in a temporary, narrowly privileged container."""
+    _set_docker_api_timeout(client, timeout_seconds)
     cache_key = _node_cache_key(base_image)
     tag = (
         f"{_NODE_PREREQUISITE_IMAGE}:{cache_key[:20]}"
@@ -807,7 +834,7 @@ def _prepare_node_image(
         DockerExecutionError,
     ) as exc:
         output = str(exc)
-        return _NodeImagePreparation(image=None, output=output)
+        return _NodeImagePreparation(image=None, output=output, tool_error=True)
     except BaseException:
         if image_created and not cache:
             try:
@@ -1045,14 +1072,15 @@ def _run_node_install(
     timeout_seconds: float,
 ) -> tuple[int, str]:
     api = container.client.api
+    log_path = f"/tmp/setup-doctor-node-{uuid.uuid4().hex}.log"
     exec_id = api.exec_create(
         container.id,
         cmd=[
-            "timeout",
-            f"{timeout_seconds:g}s",
             "/bin/sh",
             "-c",
-            _NODE_PREREQUISITE_COMMAND,
+            f"exec >{shlex.quote(log_path)} 2>&1; "
+            f"timeout {timeout_seconds:g}s /bin/sh -c "
+            f"{shlex.quote(_NODE_PREREQUISITE_COMMAND)}",
         ],
         stdout=True,
         stderr=True,
@@ -1061,20 +1089,76 @@ def _run_node_install(
         user="0",
         workdir="/",
     )["Id"]
+    api.exec_start(exec_id, detach=True)
     output_buffer = _OutputBuffer()
-    stream = api.exec_start(exec_id, stream=True, demux=True)
-    for stdout, stderr in stream:
-        if stdout:
-            output_buffer.add(_output_text(stdout))
-        if stderr:
-            output_buffer.add(_output_text(stderr))
-    output, _ = output_buffer.finish()
-    exit_code = api.exec_inspect(exec_id).get("ExitCode")
-    if not isinstance(exit_code, int):
-        raise DockerExecutionError(
-            "Could not determine whether the Node prerequisite completed."
-        )
-    return exit_code, output
+    started_at = time.monotonic()
+    deadline = started_at + timeout_seconds + 1
+    next_progress_at = _NODE_PROGRESS_INTERVAL_SECONDS
+    output_offset = 0
+
+    previous_api_timeout = getattr(
+        api,
+        "timeout",
+        _DOCKER_API_TIMEOUT_FLOOR_SECONDS,
+    )
+    if not isinstance(previous_api_timeout, (int, float)):
+        previous_api_timeout = _DOCKER_API_TIMEOUT_FLOOR_SECONDS
+    api.timeout = min(previous_api_timeout, _NODE_POLL_API_TIMEOUT_SECONDS)
+    try:
+        while True:
+            inspection = api.exec_inspect(exec_id)
+            read_result = container.exec_run(
+                [
+                    "/bin/sh",
+                    "-c",
+                    f"tail -c +{output_offset + 1} {shlex.quote(log_path)} "
+                    "2>/dev/null || true",
+                ],
+                workdir="/",
+                user="0",
+            )
+            if read_result.exit_code != 0:
+                raise DockerToolError(
+                    "Could not read the Node prerequisite output file: "
+                    f"{_output_text(read_result.output).strip()}"
+                )
+            new_output = read_result.output
+            if isinstance(new_output, bytes):
+                output_offset += len(new_output)
+            output_buffer.add(_output_text(new_output))
+
+            elapsed = time.monotonic() - started_at
+            if not inspection.get("Running", False):
+                exit_code = inspection.get("ExitCode")
+                if not isinstance(exit_code, int):
+                    raise DockerExecutionError(
+                        "Could not determine whether the Node prerequisite completed."
+                    )
+                output, _ = output_buffer.finish()
+                if exit_code == 0:
+                    cleanup = container.exec_run(
+                        ["rm", "-f", "--", log_path],
+                        workdir="/",
+                        user="0",
+                    )
+                    if cleanup.exit_code != 0:
+                        raise DockerToolError(
+                            "Could not remove the Node prerequisite output file."
+                        )
+                return exit_code, output
+            if elapsed >= timeout_seconds:
+                container.kill()
+                output, _ = output_buffer.finish()
+                return 124, output
+            if elapsed >= next_progress_at:
+                typer.echo(
+                    f"Running Node prerequisite ({elapsed:.0f}s)",
+                    err=True,
+                )
+                next_progress_at += _NODE_PROGRESS_INTERVAL_SECONDS
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+    finally:
+        api.timeout = previous_api_timeout
 
 
 class _PersistentShell:
@@ -1228,7 +1312,7 @@ class _PersistentShell:
             try:
                 self.container.kill()
             except docker.errors.DockerException as exc:
-                raise DockerExecutionError(
+                raise DockerToolError(
                     f"Could not stop timed-out command: {exc}"
                 ) from exc
             output, diagnostic = output_buffer.finish()
@@ -1245,7 +1329,7 @@ class _PersistentShell:
                 timeout_kind=timeout_kind,
             )
         except OSError as exc:
-            raise DockerExecutionError(
+            raise DockerToolError(
                 f"Could not communicate with the persistent container shell: {exc}"
             ) from exc
 
@@ -1384,6 +1468,35 @@ def _report_failure(
         typer.echo(f"Try: {diagnosis.fix}")
     typer.echo("Last 20 lines of output:")
     typer.echo(output_tail if output_tail else "(no output)")
+    return diagnosis
+
+
+def _docker_tool_error_diagnosis(command: str, secrets: list[str]) -> Diagnosis:
+    step = _mask_secrets(command, secrets)
+    return Diagnosis(
+        title=f"Docker did not respond in time while running {step}",
+        explanation=(
+            "The Docker API timed out or failed while communicating with the "
+            "container; the command's exit status is unknown."
+        ),
+        fix="Retry with a larger --timeout value, or check that Docker is responsive.",
+        confidence="confirmed",
+    )
+
+
+def _report_tool_error(
+    command: str,
+    error: str,
+    secrets: list[str],
+) -> Diagnosis:
+    diagnosis = _docker_tool_error_diagnosis(command, secrets)
+    typer.echo(f"[TOOL ERROR] {_mask_secrets(command, secrets)}")
+    typer.echo(f"Cause ({diagnosis.confidence}): {diagnosis.title}")
+    typer.echo(f"Why: {diagnosis.explanation}")
+    typer.echo(f"Try: {diagnosis.fix}")
+    details = _mask_secrets(error, secrets).strip()
+    if details:
+        typer.echo(f"Docker details: {details}")
     return diagnosis
 
 
@@ -1534,21 +1647,43 @@ def _verdict(
     found_outside_section: bool,
     run_completed: bool,
 ) -> str:
+    readme_step_number = 0
+    failing_step: Optional[int] = None
+    for step in steps:
+        if step.is_prerequisite:
+            continue
+        readme_step_number += 1
+        if failing_step is None and step.status in {"FAIL", "timeout"}:
+            failing_step = readme_step_number
+
+    prerequisite_failed = any(
+        step.is_prerequisite and step.status in {"environment", "tool error"}
+        for step in steps
+    )
+    if failing_step is not None:
+        verdict = f"README breaks at step {failing_step}"
+        if prerequisite_failed:
+            verdict += ". Node component not tested: prerequisite failed"
+        elif any(
+            step.diagnosis is not None
+            and step.diagnosis.title == _NETWORK_DISABLED_TITLE
+            for step in steps
+        ):
+            verdict += ". Network disabled; steps that need downloads were not tested"
+        elif any(step.status in {"environment", "tool error"} for step in steps):
+            verdict += ". Setup also has an environment or Docker tool problem"
+        return verdict
+
+    if prerequisite_failed:
+        return "Node component not tested: prerequisite failed"
     if any(
         step.diagnosis is not None
         and step.diagnosis.title == _NETWORK_DISABLED_TITLE
         for step in steps
     ):
         return _NETWORK_DISABLED_VERDICT
-    readme_step_number = 0
-    for step in steps:
-        if step.is_prerequisite:
-            continue
-        readme_step_number += 1
-        if step.status in {"FAIL", "timeout"}:
-            return f"README breaks at step {readme_step_number}"
     if (
-        any(step.status == "environment" for step in steps)
+        any(step.status in {"environment", "tool error"} for step in steps)
         or not run_completed
         or found_outside_section
         or not steps
@@ -1702,6 +1837,7 @@ def write_report(
     passed = sum(step.status == "PASS" for step in steps)
     failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
     environment = sum(step.status == "environment" for step in steps)
+    tool_errors = sum(step.status == "tool error" for step in steps)
     skipped = sum(step.status.startswith("SKIPPED") for step in steps)
     report_lines.extend(
         [
@@ -1710,6 +1846,7 @@ def write_report(
             f"- Passed: {passed}",
             f"- Failed: {failed}",
             f"- Environment/prerequisite issues: {environment}",
+            f"- Docker tool errors: {tool_errors}",
             f"- Skipped: {skipped}",
             "",
         ]
@@ -1758,6 +1895,7 @@ def run_commands(
     step_results: Optional[list[StepResult]] = None,
     allow_unsafe: bool = False,
     timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS,
+    node_prerequisite_timeout_seconds: Optional[float] = None,
     total_timeout: Optional[float] = None,
     cache: bool = False,
     environment: Optional[dict[str, str]] = None,
@@ -1776,6 +1914,11 @@ def run_commands(
     """Run commands sequentially in one resource-limited container."""
     probed_variables: list[str] = []
     node_version_warning: Optional[str] = None
+    node_prerequisite_timeout = (
+        _NODE_PREREQUISITE_TIMEOUT_SECONDS
+        if node_prerequisite_timeout_seconds is None
+        else node_prerequisite_timeout_seconds
+    )
     try:
         active_network_policy = NetworkPolicy(network_policy)
     except ValueError as exc:
@@ -1810,6 +1953,15 @@ def run_commands(
     work_size_enforcement = "not-applied"
     preparation_failed = False
     node_prerequisite_failed = False
+    node_prerequisite = next(
+        (
+            step
+            for step in steps
+            if step.is_prerequisite
+            and step.command.strip() == _NODE_PREREQUISITE_COMMAND
+        ),
+        None,
+    )
 
     for step in steps:
         if (
@@ -1861,20 +2013,20 @@ def run_commands(
                 ),
             )
         client = _create_client()
+        _set_docker_api_timeout(
+            client,
+            max(
+                timeout_seconds,
+                node_prerequisite_timeout
+                if node_prerequisite is not None
+                else timeout_seconds,
+            ),
+        )
         try:
             client.images.pull(image)
         except docker.errors.DockerException as exc:
             raise ImagePullError(f"Could not pull Docker image {image}: {exc}") from exc
 
-        node_prerequisite = next(
-            (
-                step
-                for step in steps
-                if step.is_prerequisite
-                and step.command.strip() == _NODE_PREREQUISITE_COMMAND
-            ),
-            None,
-        )
         execution_image = image
         if node_prerequisite is not None:
             prerequisite_started = time.monotonic()
@@ -1884,12 +2036,23 @@ def run_commands(
                     output="Node.js could not be installed because networking is off",
                 )
             else:
-                preparation = _prepare_node_image(
-                    client,
-                    image,
-                    cache,
-                    timeout_seconds=timeout_seconds,
-                )
+                try:
+                    preparation = _prepare_node_image(
+                        client,
+                        image,
+                        cache,
+                        timeout_seconds=node_prerequisite_timeout,
+                    )
+                except (
+                    docker.errors.DockerException,
+                    requests.exceptions.RequestException,
+                    DockerExecutionError,
+                ) as exc:
+                    preparation = _NodeImagePreparation(
+                        image=None,
+                        output=str(exc),
+                        tool_error=True,
+                    )
             node_prerequisite.elapsed = time.monotonic() - prerequisite_started
             if preparation.image is not None:
                 execution_image = preparation.image
@@ -1904,6 +2067,16 @@ def run_commands(
                     "[PASS] [setup-doctor prerequisite] "
                     f"{_mask_secrets(node_prerequisite.command, secrets)} "
                     f"({node_prerequisite.elapsed:.2f}s)"
+                )
+            elif preparation.tool_error:
+                node_prerequisite_failed = True
+                node_prerequisite.status = "tool error"
+                node_prerequisite.exit_code = None
+                node_prerequisite.output_tail = preparation.output
+                node_prerequisite.diagnosis = _report_tool_error(
+                    node_prerequisite.command,
+                    preparation.output,
+                    secrets,
                 )
             else:
                 node_prerequisite_failed = True
@@ -2142,6 +2315,7 @@ def run_commands(
             started_at = time.monotonic()
             result: Optional[_CommandResult] = None
             diagnosis: Optional[Diagnosis] = None
+            tool_error: Optional[Exception] = None
             while True:
                 effective_timeout = timeout_seconds
                 timeout_kind = "command"
@@ -2196,13 +2370,15 @@ def run_commands(
                 except (
                     docker.errors.DockerException,
                     requests.exceptions.RequestException,
+                    DockerToolError,
                 ) as exc:
-                    raise DockerExecutionError(
-                        f"Could not execute command in Docker: {exc}"
-                    ) from exc
+                    tool_error = exc
+                    break
                 finally:
                     progress.clear()
 
+                if tool_error is not None:
+                    break
                 result.output = _sanitize_output(result.output, secrets)
                 result.diagnostic_output = _sanitize_output(
                     result.diagnostic_output,
@@ -2313,6 +2489,11 @@ def run_commands(
 
             step.used_placeholder_variables = bool(active_placeholders)
             elapsed = step.elapsed
+            if tool_error is not None:
+                result = _CommandResult(exit_code=None, output=str(tool_error))
+                step.elapsed = time.monotonic() - started_at
+                elapsed = step.elapsed
+                diagnosis = _docker_tool_error_diagnosis(step.command, secrets)
             if result.exit_code == 0:
                 step.status = "PASS"
                 step.exit_code = result.exit_code
@@ -2358,31 +2539,40 @@ def run_commands(
                 )
             )
             step.status = (
-                "environment"
+                "tool error"
+                if tool_error is not None
+                else "environment"
                 if environment_failure
                 else "timeout"
                 if result.timed_out
                 else "FAIL"
             )
-            step.exit_code = result.exit_code
-            step.output_tail = result.output
-            step.diagnosis = _report_failure(
-                step.command,
-                result.exit_code,
-                result.output,
-                elapsed,
-                timed_out=result.timed_out,
-                diagnostic_output=result.diagnostic_output,
-                diagnosis_override=diagnosis,
-                timeout_seconds=effective_timeout,
-                timeout_kind=result.timeout_kind,
-                last_output_age=result.last_output_age,
-                secrets=secrets,
-                ran_despite_failure=step.ran_despite_failure,
-                environment_failure=environment_failure,
-                is_prerequisite=step.is_prerequisite,
-                used_placeholder_variables=step.used_placeholder_variables,
-            )
+            step.exit_code = None if tool_error is not None else result.exit_code
+            step.output_tail = _sanitize_output(result.output, secrets)
+            if tool_error is not None:
+                step.diagnosis = _report_tool_error(
+                    step.command,
+                    str(tool_error),
+                    secrets,
+                )
+            else:
+                step.diagnosis = _report_failure(
+                    step.command,
+                    result.exit_code,
+                    result.output,
+                    elapsed,
+                    timed_out=result.timed_out,
+                    diagnostic_output=result.diagnostic_output,
+                    diagnosis_override=diagnosis,
+                    timeout_seconds=effective_timeout,
+                    timeout_kind=result.timeout_kind,
+                    last_output_age=result.last_output_age,
+                    secrets=secrets,
+                    ran_despite_failure=step.ran_despite_failure,
+                    environment_failure=environment_failure,
+                    is_prerequisite=step.is_prerequisite,
+                    used_placeholder_variables=step.used_placeholder_variables,
+                )
             if step.is_prerequisite:
                 for blocked_step in steps[index + 1 :]:
                     if blocked_step.status != "Not run":
@@ -2492,11 +2682,6 @@ def run_commands(
                 components=components,
                 component_results=component_results,
                 component_suggestions=component_suggestions,
-                verdict_override=(
-                    "Node component not tested: prerequisite failed"
-                    if node_prerequisite_failed
-                    else None
-                ),
             )
     if probed_variables:
         typer.echo(

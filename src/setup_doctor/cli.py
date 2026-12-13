@@ -39,7 +39,8 @@ from setup_doctor.runner import (
     _readme_improvements,
     _probe_env_example,
     _NETWORK_DISABLED_TITLE,
-    _NETWORK_DISABLED_VERDICT,
+    _COMMAND_TIMEOUT_SECONDS,
+    _NODE_PREREQUISITE_TIMEOUT_SECONDS,
     _verdict,
     plan_steps,
     run_commands,
@@ -210,6 +211,7 @@ def _result_payload(
             "passed": sum(step.status == "PASS" for step in steps),
             "failed": failed,
             "environment": sum(step.status == "environment" for step in steps),
+            "tool_errors": sum(step.status == "tool error" for step in steps),
             "skipped": sum(step.status.startswith("SKIPPED") for step in steps),
             "not_run": sum(step.status.startswith("Not run") for step in steps),
             "components_passed": component_summary["passed"],
@@ -234,7 +236,7 @@ def _exit_code(
     if any(step.status in {"FAIL", "timeout"} for step in steps):
         return 1
     if (
-        any(step.status == "environment" for step in steps)
+        any(step.status in {"environment", "tool error"} for step in steps)
         or
         not run_completed
         or found_outside_section
@@ -256,6 +258,7 @@ def _run_per_component(
     run_servers: bool,
     allow_unsafe: bool,
     timeout: float,
+    node_prerequisite_timeout: float,
     total_timeout: Optional[float],
     cache: bool,
     environment: dict[str, str],
@@ -374,6 +377,7 @@ def _run_per_component(
             step_results=selected_steps,
             allow_unsafe=allow_unsafe,
             timeout_seconds=timeout,
+            node_prerequisite_timeout_seconds=node_prerequisite_timeout,
             total_timeout=total_timeout,
             cache=cache,
             environment=environment,
@@ -422,14 +426,15 @@ def _run_per_component(
         )
         passed = sum(step.status == "PASS" for step in component_steps)
         environment_count = sum(
-            step.status == "environment" for step in component_report_steps
+            step.status in {"environment", "tool error"}
+            for step in component_report_steps
         )
         skipped = sum(
             step.status.startswith("SKIPPED") for step in component_report_steps
         )
         prerequisite_failed = (
             prerequisite_result is not None
-            and prerequisite_result.status == "environment"
+            and prerequisite_result.status in {"environment", "tool error"}
         )
         if prerequisite_failed and component is not None and component.type == "Node":
             component_verdict = "Node component not tested: prerequisite failed"
@@ -475,14 +480,15 @@ def _run_per_component(
         )
         if root_result is not None and root_result["verdict"] != "README steps passed":
             combined += "; repository-root steps did not pass"
+        if any(
+            step.status in {"FAIL", "timeout", "environment", "tool error"}
+            or step.diagnosis is not None
+            and step.diagnosis.title == _NETWORK_DISABLED_TITLE
+            for step in steps
+        ):
+            combined = _verdict(steps, found_outside_section, completed)
     else:
         combined = results[0]["verdict"] if results else "No README setup steps"
-    if any(
-        step.diagnosis is not None
-        and step.diagnosis.title == _NETWORK_DISABLED_TITLE
-        for step in steps
-    ):
-        combined = _NETWORK_DISABLED_VERDICT
     return (
         RunResult(
             steps=steps,
@@ -540,10 +546,12 @@ def _print_summary(
     passed = sum(step.status == "PASS" for step in steps)
     failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
     environment = sum(step.status == "environment" for step in steps)
+    tool_errors = sum(step.status == "tool error" for step in steps)
     skipped = sum(step.status.startswith("SKIPPED") for step in steps)
+    tool_error_count = f"{tool_errors} tool errors, " if tool_errors else ""
     typer.echo(
         f"Summary: {passed} passed, {failed} failed, {environment} environment, "
-        f"{skipped} skipped."
+        f"{tool_error_count}{skipped} skipped."
     )
     if node_version_warning is not None:
         typer.echo(f"Runtime warning: {node_version_warning}")
@@ -578,7 +586,11 @@ def run(
     output: Optional[Path] = typer.Option(None, "--output"),
     run_servers: bool = typer.Option(False, "--run-servers"),
     allow_unsafe: bool = typer.Option(False, "--allow-unsafe"),
-    timeout: float = typer.Option(300, "--timeout"),
+    timeout: Optional[float] = typer.Option(
+        None,
+        "--timeout",
+        help="Per-command timeout (default: 300s; Node prerequisite: 900s).",
+    ),
     total_timeout: Optional[float] = typer.Option(None, "--total-timeout"),
     cache: bool = typer.Option(False, "--cache"),
     env: Optional[list[str]] = typer.Option(None, "--env"),
@@ -592,6 +604,13 @@ def run(
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
     """Run extracted setup commands in a disposable Docker container."""
+    requested_timeout = timeout
+    timeout = _COMMAND_TIMEOUT_SECONDS if timeout is None else timeout
+    node_prerequisite_timeout = (
+        _NODE_PREREQUISITE_TIMEOUT_SECONDS
+        if requested_timeout is None
+        else timeout
+    )
     output_format = output_format.casefold()
     if output_format not in {"text", "json"}:
         raise typer.BadParameter("Choose either 'text' or 'json'.", param_hint="--format")
@@ -879,6 +898,7 @@ def run(
                             run_servers=run_servers,
                             allow_unsafe=allow_unsafe,
                             timeout=timeout,
+                            node_prerequisite_timeout=node_prerequisite_timeout,
                             total_timeout=total_timeout,
                             cache=cache,
                             environment=environment,
@@ -903,6 +923,7 @@ def run(
                         run_servers=run_servers,
                         allow_unsafe=allow_unsafe,
                         timeout=timeout,
+                        node_prerequisite_timeout=node_prerequisite_timeout,
                         total_timeout=total_timeout,
                         cache=cache,
                         environment=environment,
@@ -927,6 +948,7 @@ def run(
                     step_results=steps,
                     allow_unsafe=allow_unsafe,
                     timeout_seconds=timeout,
+                    node_prerequisite_timeout_seconds=node_prerequisite_timeout,
                     total_timeout=total_timeout,
                     cache=cache,
                     environment=environment,
@@ -951,6 +973,7 @@ def run(
                 step_results=steps,
                 allow_unsafe=allow_unsafe,
                 timeout_seconds=timeout,
+                node_prerequisite_timeout_seconds=node_prerequisite_timeout,
                 total_timeout=total_timeout,
                 cache=cache,
                 environment=environment,
@@ -965,11 +988,6 @@ def run(
                 component_suggestions=component_suggestions,
             )
         steps = run_result.steps
-        if not per_component and any(
-            step.is_prerequisite and step.status == "environment"
-            for step in steps
-        ):
-            verdict_override = "Node component not tested: prerequisite failed"
     except DockerUnavailableError as exc:
         error_message = _mask_secrets(str(exc), secrets)
         docker_unavailable = True
@@ -1159,7 +1177,11 @@ def batch(
     path: Path,
     output: Path = typer.Option(Path("results.md"), "--output"),
     json_output: Path = typer.Option(Path("results.json"), "--json"),
-    timeout: float = typer.Option(600, "--timeout"),
+    timeout: Optional[float] = typer.Option(
+        None,
+        "--timeout",
+        help="Per-command timeout (default: 600s; Node prerequisite: 900s).",
+    ),
     cache: bool = typer.Option(False, "--cache"),
     probe_env: bool = typer.Option(False, "--probe-env"),
     keep_going: bool = typer.Option(False, "--keep-going"),
@@ -1169,6 +1191,13 @@ def batch(
     limit: Optional[int] = typer.Option(None, "--limit", min=1),
 ) -> None:
     """Run setup checks against public repositories listed in PATH."""
+    requested_timeout = timeout
+    timeout = 600 if timeout is None else timeout
+    node_prerequisite_timeout = (
+        _NODE_PREREQUISITE_TIMEOUT_SECONDS
+        if requested_timeout is None
+        else timeout
+    )
     if not yes_run_untrusted:
         raise typer.BadParameter(
             "Batch executes untrusted README commands. "
@@ -1198,6 +1227,7 @@ def batch(
     payload, interrupted = run_batch(
         repos,
         timeout=timeout,
+        node_prerequisite_timeout=node_prerequisite_timeout,
         cache=cache,
         probe_env=probe_env,
         keep_going=keep_going,

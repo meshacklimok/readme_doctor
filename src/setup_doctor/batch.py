@@ -171,7 +171,7 @@ def _step_counts(steps: list[StepResult]) -> tuple[int, int, int, int]:
     passed = sum(step.status == "PASS" for step in steps)
     failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
     skipped = sum(step.status.startswith("SKIPPED") for step in steps)
-    environment = sum(step.status == "environment" for step in steps)
+    environment = sum(step.status in {"environment", "tool error"} for step in steps)
     return passed, failed, skipped, environment
 
 
@@ -186,7 +186,7 @@ def _first_failure(
         else:
             readme_step_number += 1
             label = f"{readme_step_number}. {sanitize_text(step.command, local_root)}"
-        if step.status in {"FAIL", "timeout", "environment"}:
+        if step.status in {"FAIL", "timeout", "environment", "tool error"}:
             title = (
                 step.diagnosis.title
                 if step.diagnosis is not None
@@ -203,7 +203,7 @@ def _first_failure_confidence(
         (
             step.diagnosis.confidence
             for step in steps
-            if step.status in {"FAIL", "timeout", "environment"}
+            if step.status in {"FAIL", "timeout", "environment", "tool error"}
             and step.diagnosis is not None
         ),
         None,
@@ -221,7 +221,7 @@ def _unknown_errors(
         if not step.is_prerequisite:
             readme_step_number += 1
         if (
-            step.status not in {"FAIL", "timeout", "environment"}
+            step.status not in {"FAIL", "timeout", "environment", "tool error"}
             or step.diagnosis is not None
         ):
             continue
@@ -313,6 +313,7 @@ def _run_repository(
     checkout: Path,
     state: _RepoState,
     timeout: float,
+    node_prerequisite_timeout: float,
     cache: bool,
     probe_env: bool,
     keep_going: bool,
@@ -388,6 +389,7 @@ def _run_repository(
             found_outside_section=found_outside_section,
             step_results=steps,
             timeout_seconds=timeout,
+            node_prerequisite_timeout_seconds=node_prerequisite_timeout,
             cache=cache,
             keep_going=keep_going,
             probe_env=probe_env,
@@ -580,6 +582,7 @@ def run_batch(
     keep_going: bool = False,
     network_policy: str = "on",
     work_size_mb: int = 2048,
+    node_prerequisite_timeout: float = 900,
 ) -> tuple[dict[str, object], bool]:
     """Check each repository sequentially and retain partial results on Ctrl+C."""
     try:
@@ -605,6 +608,7 @@ def run_batch(
                     checkout,
                     state,
                     timeout,
+                    node_prerequisite_timeout,
                     cache,
                     probe_env,
                     keep_going,

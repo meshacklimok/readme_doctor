@@ -108,8 +108,9 @@ Save that list as `repos.txt`, then run:
 setup-doctor batch repos.txt --yes-run-untrusted
 ```
 
-Batch mode defaults to a 600-second per-command timeout and writes
-`results.md` and `results.json` in the current directory. Use `--output` and
+Batch mode defaults to a 600-second per-command timeout and a 900-second Node
+prerequisite timeout, and writes `results.md` and `results.json` in the current
+directory. Setting `--timeout` overrides both. Use `--output` and
 `--json` to choose different report paths, `--limit N` to check only the first
 N listed repositories, or `--cache`, `--probe-env`, `--keep-going`, and
 `--network off` to enable the corresponding run options. Use `--work-size-mb`
@@ -153,14 +154,26 @@ entries are assigned to `sdoctor` with readable directory/file modes and
 original executable bits preserved; setup-doctor does not recursively change
 permissions on `/work` inside the container.
 
-Each command has a 300-second timeout by default. Use `--timeout` to change
-that limit, and `--total-timeout` to cap the total time spent running setup
-commands. When a command times out, setup-doctor distinguishes active output
-from commands that have gone quiet. It retains at most 200 output lines per
-step, prints the last 20, and includes the last 15 in Markdown reports.
+README commands have a 300-second timeout by default. The separate Node.js
+prerequisite has a 900-second limit for package downloads; setting `--timeout`
+overrides both limits. `--total-timeout` caps the time spent running README
+commands. The Node prerequisite runs detached and setup-doctor polls its status
+and output, printing elapsed-time progress while it runs. Docker API requests
+use a timeout long enough for image pulls, prerequisite commits, repository
+archive copies, and container cleanup. When a README command times out,
+setup-doctor distinguishes active output from commands that have gone quiet.
+It retains at most 200 output lines per step, prints the last 20, and includes
+the last 15 in Markdown reports.
 Repeated path-based errors are collapsed and counted. Progress bars are
 collapsed in reports. Interactive terminals show a single elapsed-time line;
 non-interactive runs stay quiet.
+
+If Docker itself times out or fails while communicating with a running command,
+the step is marked `tool error`, with no command exit code. The diagnosis is
+confirmed as a Docker communication problem and recommends retrying with a
+larger `--timeout` or checking Docker. A README failure remains the headline
+verdict when environment or prerequisite problems also occur; those problems
+are appended as notes.
 
 Container execution applies a 1 GiB memory limit, a one-CPU limit, a 512-process
 limit, drops all Linux capabilities, enables `no-new-privileges`, and uses a
@@ -249,7 +262,8 @@ Useful options:
 - `--format json [--output FILE]`: produce machine-readable output.
 - `--run-servers`: run commands normally skipped as long-running.
 - `--allow-unsafe`: run labelled unsafe/non-setup commands, except `rm -rf /`.
-- `--timeout SECONDS`: set the per-command timeout (default: 300 seconds).
+- `--timeout SECONDS`: set the per-command timeout (default: 300 seconds; Node
+  prerequisite defaults to 900 seconds, and this option overrides both).
 - `--total-timeout SECONDS`: set an optional overall setup-command timeout.
 - `--cache`: persist package downloads in named Docker volumes.
 - `--env KEY=VALUE`: explicitly pass an environment variable (repeatable).

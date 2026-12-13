@@ -8,6 +8,7 @@ from typing import Optional
 
 import docker
 import pytest
+import requests
 from typer.testing import CliRunner
 
 from setup_doctor import runner
@@ -279,6 +280,7 @@ class FakePrepContainer:
         self.removed = False
         self.exec_options: dict[str, object] = {}
         self.commit_options: dict[str, object] = {}
+        self.killed = False
 
     def start(self) -> None:
         self.started = True
@@ -290,16 +292,20 @@ class FakePrepContainer:
         user: Optional[str] = None,
         demux: bool = False,
     ) -> SimpleNamespace:
-        self.exec_options = {
-            "command": command,
-            "workdir": workdir,
-            "user": user,
-            "demux": demux,
-        }
-        return SimpleNamespace(
-            exit_code=0,
-            output=(b"node installed\n", b""),
+        _ = (workdir, user, demux)
+        if command[:3] == ["rm", "-f", "--"]:
+            return SimpleNamespace(exit_code=0, output=b"")
+        offset_match = re.search(r"tail -c \+(\d+)", command[-1])
+        assert offset_match is not None
+        output = b"".join(
+            (stdout or b"") + (stderr or b"")
+            for stdout, stderr in self.client.api.output_chunks
         )
+        offset = int(offset_match.group(1)) - 1
+        return SimpleNamespace(exit_code=0, output=output[offset:])
+
+    def kill(self) -> None:
+        self.killed = True
 
     def commit(
         self,
@@ -347,24 +353,26 @@ class FakePrepAPI:
         self.exec_options: dict[str, object] = {}
         self.exec_id = "prep-exec"
         self.output_chunks = [(b"node installed\n", b"")]
+        self.exec_start_error: Optional[Exception] = None
+        self.running_polls = 0
+        self.poll_count = 0
 
     def exec_create(self, container_id: str, **kwargs: object) -> dict[str, str]:
         self.exec_options = {"container_id": container_id, **kwargs}
         return {"Id": self.exec_id}
 
-    def exec_start(
-        self,
-        exec_id: str,
-        stream: bool,
-        demux: bool,
-    ) -> list[tuple[bytes, bytes]]:
+    def exec_start(self, exec_id: str, detach: bool) -> None:
         assert exec_id == self.exec_id
-        assert stream and demux
-        return self.output_chunks
+        assert detach
+        if self.exec_start_error is not None:
+            raise self.exec_start_error
 
-    def exec_inspect(self, exec_id: str) -> dict[str, int]:
+    def exec_inspect(self, exec_id: str) -> dict[str, object]:
         assert exec_id == self.exec_id
-        return {"ExitCode": 0}
+        self.poll_count += 1
+        if self.poll_count <= self.running_polls:
+            return {"Running": True, "ExitCode": None}
+        return {"Running": False, "ExitCode": 0}
 
 
 def _readme(tmp_path, commands: str = "echo first\necho second") -> str:
@@ -403,6 +411,7 @@ def test_run_reports_all_steps_passing_and_reuses_container(tmp_path, monkeypatc
     assert "PROMPT_COMMAND=''" in client.api.create_options["cmd"][4]
     assert "VIRTUAL_ENV_DISABLE_PROMPT=1" in client.api.create_options["cmd"][4]
     assert client.images.pulled == ["python:3.12-slim"]
+    assert client.api.timeout == 310
     assert client.create_options["command"] == ["sleep", "infinity"]
     assert container.events[:4] == [
         "create",
@@ -743,6 +752,7 @@ def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) ->
         "passed": 1,
         "failed": 0,
         "environment": 0,
+        "tool_errors": 0,
         "skipped": 0,
         "not_run": 0,
         "components_passed": 0,
@@ -901,6 +911,7 @@ def test_json_no_commands_returns_exit_code_two(tmp_path) -> None:
         "passed": 0,
         "failed": 0,
         "environment": 0,
+        "tool_errors": 0,
         "skipped": 0,
         "not_run": 0,
         "components_passed": 0,
@@ -1200,6 +1211,40 @@ def test_run_reports_timeout_and_stops(tmp_path, monkeypatch) -> None:
     assert len(container.commands) == 1
     assert container.killed
     assert container.removed
+
+
+def test_timeout_option_also_limits_node_prerequisite(tmp_path, monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def successful_run(commands: list[str], **kwargs: object) -> runner.RunResult:
+        _ = commands
+        captured.update(kwargs)
+        steps = kwargs["step_results"]
+        assert isinstance(steps, list)
+        for step in steps:
+            step.status = "PASS"
+            step.exit_code = 0
+        return runner.RunResult(steps=steps, completed=True)
+
+    monkeypatch.setattr(cli, "run_commands", successful_run)
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo hello"),
+            "--timeout",
+            "23",
+            "--yes",
+            "--format",
+            "json",
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 0
+    assert captured["timeout_seconds"] == 23
+    assert captured["node_prerequisite_timeout_seconds"] == 23
+    assert payload["verdict"] == "README steps passed"
 
 
 def test_timeout_while_output_is_changing_suggests_a_larger_timeout(
@@ -1757,7 +1802,7 @@ def test_mixed_python_node_project_lists_and_runs_node_prerequisite(
             if client is not None
             and base_image == "python:3.12-slim"
             and not cache
-            and kwargs == {"timeout_seconds": 300}
+            and kwargs == {"timeout_seconds": 900}
             else runner._NodeImagePreparation(image=None, output="unexpected input")
         ),
     )
@@ -1787,6 +1832,137 @@ def test_mixed_python_node_project_lists_and_runs_node_prerequisite(
     assert client.create_options["image"] == "setup-doctor/node-prerequisite:test"
     assert "## Step 1: PASS ([setup-doctor prerequisite])" in report
     assert "Verdict: README steps passed" in result.stdout
+
+
+def test_readme_failure_precedes_node_prerequisite_note_everywhere(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "mixed"
+    project.mkdir()
+    (project / "manage.py").write_text("", encoding="utf-8")
+    (project / "frontend").mkdir()
+    (project / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+    readme = project / "README.md"
+    readme.write_text(
+        "# Install\n\n```sh\n"
+        "pip install example\n"
+        "cd frontend\nnpm install\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        runner,
+        "_create_client",
+        lambda: FakeClient(
+            FakeContainer(
+                [
+                    _result(
+                        1,
+                        b"ERROR: Could not find a version that satisfies the requirement",
+                    )
+                ]
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        runner,
+        "_prepare_node_image",
+        lambda *_args, **_kwargs: runner._NodeImagePreparation(
+            image=None,
+            output="apt package installation failed",
+        ),
+    )
+    report_path = tmp_path / "mixed-failure.md"
+
+    text_result = CliRunner().invoke(
+        app,
+        ["run", str(readme), "--repo", str(project), "--yes"],
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(readme),
+            "--repo",
+            str(project),
+            "--yes",
+            "--format",
+            "json",
+            "--report",
+            str(report_path),
+        ],
+    )
+    payload = json.loads(result.stdout)
+    expected_verdict = (
+        "README breaks at step 1. Node component not tested: prerequisite failed"
+    )
+
+    assert text_result.exit_code == 1
+    assert f"Verdict: {expected_verdict}" in text_result.stdout
+    assert result.exit_code == 1
+    assert payload["verdict"] == expected_verdict
+    assert f"Verdict: {expected_verdict}" in report_path.read_text(encoding="utf-8")
+
+
+def test_docker_exec_read_timeout_is_reported_as_tool_error(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "mixed"
+    project.mkdir()
+    (project / "manage.py").write_text("", encoding="utf-8")
+    (project / "frontend").mkdir()
+    (project / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+    readme = project / "README.md"
+    readme.write_text(
+        "# Install\n\n```sh\ncd frontend\nnpm install\n```\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer([_result(0)])
+    monkeypatch.setattr(runner, "_create_client", lambda: FakeClient(container))
+    monkeypatch.setattr(
+        runner,
+        "_prepare_node_image",
+        lambda *_args, **_kwargs: runner._NodeImagePreparation(
+            image=None,
+            output="read timeout (read timeout=60)",
+            tool_error=True,
+        ),
+    )
+    report_path = tmp_path / "docker-tool-error.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(readme),
+            "--repo",
+            str(project),
+            "--yes",
+            "--format",
+            "json",
+            "--report",
+            str(report_path),
+        ],
+    )
+    payload = json.loads(result.stdout)
+    prerequisite = payload["steps"][0]
+    report = report_path.read_text(encoding="utf-8")
+
+    assert result.exit_code == 2
+    assert prerequisite["status"] == "tool error"
+    assert prerequisite["exit_code"] is None
+    assert prerequisite["diagnosis"]["title"] == (
+        "Docker did not respond in time while running "
+        "apt-get update && apt-get install -y --no-install-recommends nodejs npm"
+    )
+    assert prerequisite["diagnosis"]["confidence"] == "confirmed"
+    assert "--timeout" in prerequisite["diagnosis"]["fix"]
+    assert "Docker" in prerequisite["diagnosis"]["fix"]
+    assert payload["summary"]["tool_errors"] == 1
+    assert "Exit code: unknown" not in report
+    assert "Cause (hypothesis)" not in report
+    assert "Check Docker networking" not in prerequisite["diagnosis"]["fix"]
+    assert "selected base image" not in prerequisite["diagnosis"]["fix"]
 
 
 def test_no_prereqs_omits_mixed_project_node_install(tmp_path, monkeypatch) -> None:
@@ -2432,7 +2608,7 @@ def test_failed_node_prerequisite_does_not_block_python_component(
             if client is not None
             and base_image == "python:3.12-slim"
             and not cache
-            and kwargs == {"timeout_seconds": 300}
+            and kwargs == {"timeout_seconds": 900}
             else runner._NodeImagePreparation(image=None, output="unexpected input")
         ),
     )
@@ -2653,6 +2829,8 @@ def test_real_docker_node_prerequisite_uses_separate_prep_image() -> None:
                     "node --version && awk '/^CapBnd:/ {print $2}' /proc/self/status"
                 ),
             ],
+            timeout_seconds=900,
+            node_prerequisite_timeout_seconds=900,
         )
     except (runner.DockerUnavailableError, docker.errors.DockerException) as exc:
         pytest.skip(str(exc))
@@ -2913,22 +3091,19 @@ def test_node_prerequisite_cache_reuses_image_for_base_and_command() -> None:
     assert options["network_mode"] == "bridge"
     assert options["environment"] == {}
     assert "volumes" not in options
-    assert client.api.exec_options == {
-        "container_id": "prep-container-2",
-        "cmd": [
-            "timeout",
-            "300s",
-            "/bin/sh",
-            "-c",
-            runner._NODE_PREREQUISITE_COMMAND,
-        ],
-        "stdout": True,
-        "stderr": True,
-        "stdin": False,
-        "tty": False,
-        "user": "0",
-        "workdir": "/",
-    }
+    assert client.api.exec_options["container_id"] == "prep-container-2"
+    assert client.api.exec_options["cmd"][:2] == ["/bin/sh", "-c"]
+    assert client.api.exec_options["cmd"][2].startswith(
+        "exec >/tmp/setup-doctor-node-"
+    )
+    assert "timeout 900s /bin/sh -c" in client.api.exec_options["cmd"][2]
+    assert client.api.exec_options["stdout"] is True
+    assert client.api.exec_options["stderr"] is True
+    assert client.api.exec_options["stdin"] is False
+    assert client.api.exec_options["tty"] is False
+    assert client.api.exec_options["user"] == "0"
+    assert client.api.exec_options["workdir"] == "/"
+    assert client.api.timeout == 910
 
 
 def test_node_prep_output_keeps_only_last_200_lines() -> None:
@@ -2946,6 +3121,41 @@ def test_node_prep_output_keeps_only_last_200_lines() -> None:
     assert len(output_lines) == 200
     assert output_lines[0] == "line 50"
     assert output_lines[-1] == "line 249"
+
+
+def test_node_prep_polls_slow_exec_and_prints_elapsed_progress(
+    monkeypatch, capsys
+) -> None:
+    client = FakePrepClient()
+    client.api.running_polls = 2
+    monkeypatch.setattr(runner, "_NODE_PROGRESS_INTERVAL_SECONDS", 0.1)
+    container = FakePrepContainer(client)
+
+    exit_code, output = runner._run_node_install(container, timeout_seconds=5)
+
+    assert exit_code == 0
+    assert output == "node installed"
+    assert client.api.poll_count == 3
+    assert "Running Node prerequisite (" in capsys.readouterr().err
+
+
+def test_node_prep_classifies_exec_read_timeout_as_tool_error() -> None:
+    client = FakePrepClient()
+    client.api.exec_start_error = requests.exceptions.ReadTimeout(
+        "read timeout (read timeout=60)"
+    )
+
+    result = runner._prepare_node_image(
+        client,
+        "python:3.12-slim",
+        cache=False,
+        timeout_seconds=30,
+    )
+
+    assert result.image is None
+    assert result.tool_error
+    assert "read timeout=60" in result.output
+    assert client.prep_containers[0].removed
 
 
 def test_repo_copy_failure_shows_details_and_still_removes_container(
