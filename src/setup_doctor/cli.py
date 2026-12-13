@@ -17,13 +17,16 @@ from setup_doctor.components import (
     attribute_commands,
     detect_components,
 )
-from setup_doctor.extract import extract_commands_with_fallback
+from setup_doctor.extract import (
+    extract_commands_with_source,
+)
 from setup_doctor.image import (
     choose_image,
     needs_node_prerequisite,
     node_engine_requirement,
 )
 from setup_doctor.runner import (
+    ContainerPreparationError,
     DockerExecutionError,
     DockerUnavailableError,
     ImagePullError,
@@ -35,6 +38,8 @@ from setup_doctor.runner import (
     _mask_secrets,
     _readme_improvements,
     _probe_env_example,
+    _NETWORK_DISABLED_TITLE,
+    _NETWORK_DISABLED_VERDICT,
     _verdict,
     plan_steps,
     run_commands,
@@ -351,10 +356,14 @@ def _run_per_component(
                 is_prerequisite=True,
                 component=component.path,
                 component_type=component.type,
+                node_requirement_documented=(
+                    component_steps[0].node_requirement_documented
+                    if component_steps
+                    else False
+                ),
                 working_directory=component.path,
             )
             selected_steps.insert(0, prerequisite)
-            selected_commands.insert(0, prerequisite.command)
 
         run_result = run_commands(
             selected_commands,
@@ -378,6 +387,10 @@ def _run_per_component(
             component_mode=True,
         )
         result_offset = len(selected_steps) - len(steps)
+        prerequisite_result = next(
+            (step for step in run_result.steps if step.is_prerequisite),
+            None,
+        )
         for index in selected_indexes:
             original_step = steps[index]
             executed_step = run_result.steps[index + result_offset]
@@ -387,6 +400,9 @@ def _run_per_component(
                     step_field.name,
                     getattr(executed_step, step_field.name),
                 )
+        if prerequisite_result is not None:
+            insertion_index = min(selected_indexes, default=len(steps))
+            steps.insert(insertion_index, prerequisite_result)
         completed = completed and run_result.completed
         probed_variables.extend(
             name
@@ -398,19 +414,35 @@ def _run_per_component(
             and run_result.node_version_warning not in node_warnings
         ):
             node_warnings.append(run_result.node_version_warning)
-        failed = sum(step.status in {"FAIL", "timeout"} for step in component_steps)
+        component_report_steps = list(component_steps)
+        if prerequisite_result is not None:
+            component_report_steps.insert(0, prerequisite_result)
+        failed = sum(
+            step.status in {"FAIL", "timeout"} for step in component_report_steps
+        )
         passed = sum(step.status == "PASS" for step in component_steps)
         environment_count = sum(
-            step.status == "environment" for step in component_steps
+            step.status == "environment" for step in component_report_steps
         )
         skipped = sum(
-            step.status.startswith("SKIPPED") for step in component_steps
+            step.status.startswith("SKIPPED") for step in component_report_steps
         )
-        component_verdict = (
-            _verdict(component_steps, found_outside_section, run_result.completed)
-            if any(step.status != "Not run" for step in component_steps)
-            else "No README setup steps"
+        prerequisite_failed = (
+            prerequisite_result is not None
+            and prerequisite_result.status == "environment"
         )
+        if prerequisite_failed and component is not None and component.type == "Node":
+            component_verdict = "Node component not tested: prerequisite failed"
+        else:
+            component_verdict = (
+                _verdict(
+                    component_report_steps,
+                    found_outside_section,
+                    run_result.completed,
+                )
+                if any(step.status != "Not run" for step in component_report_steps)
+                else "No README setup steps"
+            )
         results.append(
             {
                 "path": title,
@@ -432,6 +464,11 @@ def _run_per_component(
             item["verdict"] == "README steps passed" for item in component_results
         )
         combined = f"{passed_components} of {len(components)} components passed"
+        if any(
+            item["verdict"] == "Node component not tested: prerequisite failed"
+            for item in component_results
+        ):
+            combined += "; Node component not tested: prerequisite failed"
         root_result = next(
             (item for item in results if item["type"] == "Repository root"),
             None,
@@ -440,6 +477,12 @@ def _run_per_component(
             combined += "; repository-root steps did not pass"
     else:
         combined = results[0]["verdict"] if results else "No README setup steps"
+    if any(
+        step.diagnosis is not None
+        and step.diagnosis.title == _NETWORK_DISABLED_TITLE
+        for step in steps
+    ):
+        combined = _NETWORK_DISABLED_VERDICT
     return (
         RunResult(
             steps=steps,
@@ -472,9 +515,10 @@ def extract(path: Path) -> None:
     if not path.is_file():
         raise typer.BadParameter(f"File does not exist: {path}", param_hint="path")
 
-    commands, found_outside_section = extract_commands_with_fallback(
+    commands, fallback_section, found_outside_section = extract_commands_with_source(
         path.read_text(encoding="utf-8")
     )
+    found_outside_section = found_outside_section or fallback_section is not None
     if found_outside_section:
         typer.echo(
             "Note: Shell commands were found outside an install section."
@@ -566,8 +610,13 @@ def run(
     environment_names = list(environment)
     secrets = list(environment.values())
 
-    commands, found_outside_section = extract_commands_with_fallback(
-        path.read_text(encoding="utf-8")
+    readme_text = path.read_text(encoding="utf-8")
+    commands, fallback_section, found_outside_section = extract_commands_with_source(
+        readme_text
+    )
+    found_outside_section = found_outside_section or fallback_section is not None
+    node_requirement_documented = bool(
+        re.search(r"\b(?:node(?:\.js)?|npm)\b", readme_text, re.IGNORECASE)
     )
     project_root = path.parent
     requested_image = image
@@ -696,6 +745,7 @@ def run(
             attribution.component.type if attribution.component is not None else None
         )
         step.working_directory = attribution.working_directory
+        step.node_requirement_documented = node_requirement_documented
     if components:
         typer.echo("Detected components:", err=json_mode)
         for component, details in zip(components, component_payloads):
@@ -707,6 +757,10 @@ def run(
                 err=json_mode,
             )
     if add_node_prerequisite and not per_component:
+        node_component = next(
+            (component for component in components if component.type == "Node"),
+            None,
+        )
         steps.insert(
             0,
             StepResult(
@@ -715,6 +769,9 @@ def run(
                     "--no-install-recommends nodejs npm"
                 ),
                 is_prerequisite=True,
+                component=node_component.path if node_component is not None else None,
+                component_type="Node" if node_component is not None else None,
+                node_requirement_documented=node_requirement_documented,
             ),
         )
     total_timeout_label = (
@@ -746,6 +803,7 @@ def run(
             f"{'[setup-doctor prerequisite] ' if step.is_prerequisite else ''}"
             f"{f'[component: {step.component} ({step.component_type})] ' if step.component is not None else ''}"
             f"{_mask_secrets(command, secrets)}"
+            f"{f' [from a {fallback_section} section]' if fallback_section is not None else ''}"
             f"{_mask_secrets(skip_note, secrets)}",
             err=json_mode,
         )
@@ -907,9 +965,21 @@ def run(
                 component_suggestions=component_suggestions,
             )
         steps = run_result.steps
+        if not per_component and any(
+            step.is_prerequisite and step.status == "environment"
+            for step in steps
+        ):
+            verdict_override = "Node component not tested: prerequisite failed"
     except DockerUnavailableError as exc:
         error_message = _mask_secrets(str(exc), secrets)
         docker_unavailable = True
+    except ContainerPreparationError as exc:
+        reason = _mask_secrets(str(exc), secrets)
+        typer.echo(
+            f"Setup Doctor could not prepare the container: {reason}",
+            err=True,
+        )
+        raise typer.Exit(code=3) from exc
     except (ImagePullError, RepositoryError, DockerExecutionError) as exc:
         error_message = _mask_secrets(str(exc), secrets)
     except OSError as exc:
@@ -1068,7 +1138,7 @@ def run(
 def clean() -> None:
     """Remove setup-doctor containers and named package-cache volumes."""
     try:
-        removed_containers, removed_volumes = clean_docker_resources()
+        removed_containers, removed_volumes, removed_images = clean_docker_resources()
     except DockerUnavailableError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=3) from exc
@@ -1078,7 +1148,9 @@ def clean() -> None:
 
     typer.echo(
         f"Removed {removed_containers} setup-doctor containers and "
-        f"{removed_volumes} package-cache volumes."
+        f"{removed_volumes} package-cache volumes, and "
+        f"{removed_images} Node prerequisite image"
+        f"{'s' if removed_images != 1 else ''}."
     )
 
 

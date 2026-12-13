@@ -1,6 +1,7 @@
 """Run extracted setup commands in a disposable Docker container."""
 
 import io
+import hashlib
 import os
 import posixpath
 import re
@@ -41,6 +42,18 @@ _DEFAULT_WORK_SIZE_MB = 2048
 _TMPFS_SIZE = "256m"
 _PID_LIMIT = 512
 _SETUP_USER = "sdoctor"
+_NETWORK_DISABLED_TITLE = "The container has no network access (--network off)"
+_NETWORK_DISABLED_VERDICT = (
+    "Setup incomplete: network disabled; steps that need downloads were not tested"
+)
+_SETUP_UID = 10000
+_SETUP_GID = 10000
+_MAX_CAPTURED_OUTPUT_LINES = 200
+_MAX_OUTPUT_LINE_CHARS = 16384
+_OUTPUT_PATH_PATTERN = re.compile(
+    r"""(?P<quote>['"])/[^'"\r\n]*(?P=quote)|"""
+    r"""(?<![\w'"])/(?:[^/\s:'"]+/)*[^/\s:'"]+"""
+)
 _CACHE_VOLUMES = {
     "setup-doctor-pip-cache": "/home/sdoctor/.cache/pip",
     "setup-doctor-npm-cache": "/home/sdoctor/.npm",
@@ -51,6 +64,14 @@ _MAX_ENV_PROBES = 15
 _NODE_PREREQUISITE_COMMAND = (
     "apt-get update && apt-get install -y --no-install-recommends nodejs npm"
 )
+_NODE_PREREQUISITE_CAPABILITIES = [
+    "CHOWN",
+    "SETUID",
+    "SETGID",
+    "DAC_OVERRIDE",
+    "FOWNER",
+]
+_NODE_PREREQUISITE_IMAGE = "setup-doctor/node-prerequisite"
 _LONG_RUNNING_PATTERNS = (
     re.compile(r"\brunserver\b", re.IGNORECASE),
     re.compile(r"\bflask\s+run\b", re.IGNORECASE),
@@ -113,6 +134,7 @@ class StepResult:
     component: Optional[str] = None
     component_type: Optional[str] = None
     working_directory: Optional[str] = None
+    node_requirement_documented: bool = False
 
 
 @dataclass
@@ -126,6 +148,13 @@ class RunResult:
 class NetworkPolicy(str, Enum):
     ON = "on"
     OFF = "off"
+
+
+@dataclass(frozen=True)
+class _NodeImagePreparation:
+    image: Optional[str]
+    output: str = ""
+    cached: bool = False
 
 
 def is_long_running_command(command: str) -> bool:
@@ -484,6 +513,10 @@ class DockerExecutionError(RuntimeError):
     """Raised when Docker cannot create or run the setup container."""
 
 
+class ContainerPreparationError(DockerExecutionError):
+    """Raised when the container cannot be prepared before README execution."""
+
+
 class WorkDirectoryLimitError(DockerExecutionError):
     """Raised when /work exceeds its configured writable size limit."""
 
@@ -511,31 +544,42 @@ def _create_client() -> docker.DockerClient:
 def _ensure_setup_user(
     container: docker.models.containers.Container,
 ) -> None:
-    # Keep user creation compatible with cap_drop=ALL; useradd may need shadow-file capabilities.
     command = (
         "set -eu; "
-        "if ! id -u sdoctor >/dev/null 2>&1; then "
-        "uid=10000; "
-        "while grep -q \"^[^:]*:[^:]*:${uid}:\" /etc/passwd || "
-        "grep -q \"^[^:]*:[^:]*:${uid}:\" /etc/group; "
-        "do uid=$((uid + 1)); done; "
-        "printf 'sdoctor:x:%s:%s:setup-doctor:/home/sdoctor:/bin/bash\\n' "
-        "\"$uid\" \"$uid\" >> /etc/passwd; "
-        "printf 'sdoctor:x:%s:\\n' \"$uid\" >> /etc/group; "
+        f"if grep -q '^sdoctor:' /etc/passwd && "
+        f"! grep -q '^sdoctor:[^:]*:{_SETUP_UID}:{_SETUP_GID}:' /etc/passwd; then "
+        "echo 'existing sdoctor account has incompatible ids' >&2; exit 1; fi; "
+        f"if grep -q '^sdoctor:' /etc/group && "
+        f"! grep -q '^sdoctor:[^:]*:{_SETUP_GID}:' /etc/group; then "
+        "echo 'existing sdoctor group has an incompatible id' >&2; exit 1; fi; "
+        f"if grep -q '^[^:]*:[^:]*:{_SETUP_UID}:' /etc/passwd && "
+        f"! grep -q '^sdoctor:[^:]*:{_SETUP_UID}:' /etc/passwd; then "
+        "echo 'setup UID is already in use' >&2; exit 1; fi; "
+        f"if grep -q '^[^:]*:[^:]*:{_SETUP_GID}:' /etc/group && "
+        f"! grep -q '^sdoctor:[^:]*:{_SETUP_GID}:' /etc/group; then "
+        "echo 'setup GID is already in use' >&2; exit 1; fi; "
+        f"if ! grep -q '^sdoctor:[^:]*:{_SETUP_GID}:' /etc/group; then "
+        f"printf 'sdoctor:x:{_SETUP_GID}:\\n' >> /etc/group; fi; "
+        f"if ! grep -q '^sdoctor:[^:]*:{_SETUP_UID}:' /etc/passwd; then "
+        f"printf 'sdoctor:x:{_SETUP_UID}:{_SETUP_GID}:setup-doctor:"
+        "/home/sdoctor:/bin/bash\\n' >> /etc/passwd; "
         "fi; "
         "mkdir -p /home/sdoctor; chmod 0777 /home/sdoctor"
     )
-    result = container.exec_run(
-        ["/bin/sh", "-c", command],
-        workdir="/",
-        user="0",
-    )
+    try:
+        result = container.exec_run(
+            ["/bin/sh", "-c", command],
+            workdir="/",
+            user="0",
+        )
+    except docker.errors.DockerException as exc:
+        raise ContainerPreparationError("could not create the sdoctor user") from exc
     if result.exit_code != 0:
         details = _output_text(result.output).strip()
-        raise DockerExecutionError(
-            "Could not create the non-root sdoctor user in the container: "
-            f"{details or 'user setup failed'}"
-        )
+        reason = "could not create the sdoctor user"
+        if details:
+            reason += f" ({details[:160]})"
+        raise ContainerPreparationError(reason)
 
 
 def _storage_option_unsupported(error: docker.errors.APIError) -> bool:
@@ -612,11 +656,12 @@ def _cache_mounts(client: docker.DockerClient) -> dict[str, dict[str, str]]:
     return mounts
 
 
-def clean_docker_resources() -> tuple[int, int]:
-    """Remove setup-doctor containers and its two named package-cache volumes."""
+def clean_docker_resources() -> tuple[int, int, int]:
+    """Remove setup-doctor containers, images, and named package-cache volumes."""
     client = _create_client()
     removed_containers = 0
     removed_volumes = 0
+    removed_images = 0
     errors: list[str] = []
     try:
         try:
@@ -655,6 +700,29 @@ def clean_docker_resources() -> tuple[int, int]:
                 continue
             except docker.errors.DockerException as exc:
                 errors.append(f"volume {volume.name}: {exc}")
+
+        try:
+            images = client.images.list(filters={"label": f"{_SETUP_DOCTOR_LABEL}=true"})
+        except docker.errors.DockerException as exc:
+            raise DockerExecutionError(
+                f"Could not list setup-doctor images: {exc}"
+            ) from exc
+
+        for image in images:
+            labels = (
+                image.attrs.get("Config", {}).get("Labels") or {}
+                if isinstance(image.attrs, dict)
+                else {}
+            )
+            if "setup-doctor-node-cache-key" not in labels:
+                continue
+            try:
+                client.images.remove(image.id, force=True)
+                removed_images += 1
+            except docker.errors.NotFound:
+                continue
+            except docker.errors.DockerException as exc:
+                errors.append(f"image {image.id}: {exc}")
     finally:
         try:
             client.close()
@@ -665,7 +733,103 @@ def clean_docker_resources() -> tuple[int, int]:
         raise DockerExecutionError(
             "Some setup-doctor resources could not be removed: " + "; ".join(errors)
         )
-    return removed_containers, removed_volumes
+    return removed_containers, removed_volumes, removed_images
+
+
+def _node_cache_key(base_image: str) -> str:
+    return hashlib.sha256(
+        f"{base_image}\0{_NODE_PREREQUISITE_COMMAND}".encode()
+    ).hexdigest()
+
+
+def _prepare_node_image(
+    client: docker.DockerClient,
+    base_image: str,
+    cache: bool,
+    timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS,
+) -> _NodeImagePreparation:
+    """Install Node in a temporary, narrowly privileged container."""
+    cache_key = _node_cache_key(base_image)
+    tag = (
+        f"{_NODE_PREREQUISITE_IMAGE}:{cache_key[:20]}"
+        if cache
+        else f"{_NODE_PREREQUISITE_IMAGE}:run-{uuid.uuid4().hex}"
+    )
+    if cache:
+        try:
+            cached_image = client.images.get(tag)
+        except docker.errors.ImageNotFound:
+            cached_image = None
+        if cached_image is not None:
+            labels = cached_image.attrs.get("Config", {}).get("Labels") or {}
+            if labels.get("setup-doctor-node-cache-key") == cache_key:
+                return _NodeImagePreparation(image=tag, cached=True)
+            client.images.remove(tag, force=True)
+
+    container: Optional[docker.models.containers.Container] = None
+    image_created = False
+    output = ""
+    try:
+        container = client.containers.create(
+            base_image,
+            command=["sleep", "infinity"],
+            mem_limit="1g",
+            nano_cpus=1_000_000_000,
+            pids_limit=_PID_LIMIT,
+            privileged=False,
+            cap_drop=["ALL"],
+            cap_add=_NODE_PREREQUISITE_CAPABILITIES,
+            security_opt=["no-new-privileges:true"],
+            network_mode="bridge",
+            environment={},
+            labels={_SETUP_DOCTOR_LABEL: "true"},
+        )
+        container.start()
+        exit_code, output = _run_node_install(
+            container,
+            timeout_seconds,
+        )
+        if exit_code != 0:
+            return _NodeImagePreparation(image=None, output=output)
+        container.commit(
+            repository=_NODE_PREREQUISITE_IMAGE,
+            tag=tag.rsplit(":", maxsplit=1)[-1],
+            changes=[
+                f"LABEL {_SETUP_DOCTOR_LABEL}=true",
+                f"LABEL setup-doctor-node-cache-key={cache_key}",
+            ],
+        )
+        image_created = True
+        return _NodeImagePreparation(image=tag, cached=cache)
+    except (
+        docker.errors.DockerException,
+        requests.exceptions.RequestException,
+        DockerExecutionError,
+    ) as exc:
+        output = str(exc)
+        return _NodeImagePreparation(image=None, output=output)
+    except BaseException:
+        if image_created and not cache:
+            try:
+                client.images.remove(tag, force=True)
+            except docker.errors.DockerException:
+                pass
+        raise
+    finally:
+        if container is not None:
+            try:
+                container.remove(force=True)
+            except docker.errors.NotFound:
+                pass
+            except docker.errors.DockerException as exc:
+                if image_created and not cache:
+                    try:
+                        client.images.remove(tag, force=True)
+                    except docker.errors.DockerException:
+                        pass
+                raise DockerExecutionError(
+                    f"Could not remove Node prerequisite container: {exc}"
+                ) from exc
 
 
 def _repository_archive(
@@ -734,6 +898,15 @@ def _archive_directory(
         else PathSpec.from_lines("gitignore", [])
     )
     with tarfile.open(fileobj=archive_buffer, mode="w") as archive:
+        work_directory = tarfile.TarInfo(name=".")
+        work_directory.type = tarfile.DIRTYPE
+        work_directory.mode = 0o755
+        work_directory.uid = _SETUP_UID
+        work_directory.gid = _SETUP_GID
+        work_directory.uname = _SETUP_USER
+        work_directory.gname = _SETUP_USER
+        archive.addfile(work_directory)
+
         for root, directories, filenames in os.walk(directory, followlinks=False):
             root_path = Path(root)
             retained_directories = []
@@ -755,11 +928,16 @@ def _archive_directory(
 
             for name in directories:
                 item = root_path / name
-                archive.add(
-                    item,
+                tar_info = archive.gettarinfo(
+                    str(item),
                     arcname=item.relative_to(directory).as_posix(),
-                    recursive=False,
                 )
+                tar_info.mode = 0o755
+                tar_info.uid = _SETUP_UID
+                tar_info.gid = _SETUP_GID
+                tar_info.uname = _SETUP_USER
+                tar_info.gname = _SETUP_USER
+                archive.addfile(tar_info)
             for name in filenames:
                 item = root_path / name
                 relative_path = item.relative_to(directory).as_posix()
@@ -773,11 +951,14 @@ def _archive_directory(
                 ):
                     skipped_files += 1
                 else:
-                    archive.add(
-                        item,
-                        arcname=relative_path,
-                        recursive=False,
-                    )
+                    tar_info = archive.gettarinfo(str(item), arcname=relative_path)
+                    tar_info.mode = 0o755 if item.stat().st_mode & 0o111 else 0o644
+                    tar_info.uid = _SETUP_UID
+                    tar_info.gid = _SETUP_GID
+                    tar_info.uname = _SETUP_USER
+                    tar_info.gname = _SETUP_USER
+                    with item.open("rb") as source:
+                        archive.addfile(tar_info, source)
                     copied_files += 1
                     copied_bytes += item.stat().st_size
 
@@ -794,12 +975,13 @@ def _output_text(output: object) -> str:
 
 class _OutputBuffer:
     def __init__(self) -> None:
-        self.lines: deque[str] = deque(maxlen=20)
+        self.lines: deque[str] = deque(maxlen=_MAX_CAPTURED_OUTPUT_LINES)
         self.pending_line = ""
         self.last_progress_line = ""
         self.last_line: Optional[str] = None
         self.diagnostic_output = ""
         self.last_output_at: Optional[float] = None
+        self.path_line_counts: dict[str, int] = {}
 
     def add(self, text: str) -> None:
         self.diagnostic_output = (self.diagnostic_output + text)[-4096:]
@@ -815,6 +997,8 @@ class _OutputBuffer:
                 self.last_progress_line = ""
             else:
                 self.pending_line += character
+                if len(self.pending_line) > _MAX_OUTPUT_LINE_CHARS:
+                    self.pending_line = self.pending_line[-_MAX_OUTPUT_LINE_CHARS:]
                 self.last_progress_line = ""
 
     def record_output(self) -> None:
@@ -822,7 +1006,18 @@ class _OutputBuffer:
 
     def _append_line(self, line: str) -> None:
         line = line.rstrip()
-        if line and line != self.last_line:
+        if not line:
+            return
+        template, path_count = _OUTPUT_PATH_PATTERN.subn("...", line)
+        if path_count:
+            if template not in self.path_line_counts and len(self.path_line_counts) >= (
+                _MAX_CAPTURED_OUTPUT_LINES
+            ):
+                del self.path_line_counts[next(iter(self.path_line_counts))]
+            self.path_line_counts[template] = (
+                self.path_line_counts.get(template, 0) + 1
+            )
+        if line != self.last_line:
             self.lines.append(line)
             self.last_line = line
 
@@ -830,7 +1025,56 @@ class _OutputBuffer:
         self._append_line(self.pending_line or self.last_progress_line)
         self.pending_line = ""
         self.last_progress_line = ""
-        return "\n".join(self.lines), self.diagnostic_output
+        output_lines: list[str] = []
+        seen_path_templates: set[str] = set()
+        for line in self.lines:
+            template, path_count = _OUTPUT_PATH_PATTERN.subn("...", line)
+            if path_count:
+                total_count = self.path_line_counts.get(template, 1)
+                if total_count > 1:
+                    if template in seen_path_templates:
+                        continue
+                    seen_path_templates.add(template)
+                    line = f"{template} (repeated {total_count:,} times)"
+            output_lines.append(line)
+        return "\n".join(output_lines), self.diagnostic_output
+
+
+def _run_node_install(
+    container: docker.models.containers.Container,
+    timeout_seconds: float,
+) -> tuple[int, str]:
+    api = container.client.api
+    exec_id = api.exec_create(
+        container.id,
+        cmd=[
+            "timeout",
+            f"{timeout_seconds:g}s",
+            "/bin/sh",
+            "-c",
+            _NODE_PREREQUISITE_COMMAND,
+        ],
+        stdout=True,
+        stderr=True,
+        stdin=False,
+        tty=False,
+        user="0",
+        workdir="/",
+    )["Id"]
+    output_buffer = _OutputBuffer()
+    stream = api.exec_start(exec_id, stream=True, demux=True)
+    for stdout, stderr in stream:
+        if stdout:
+            output_buffer.add(_output_text(stdout))
+        if stderr:
+            output_buffer.add(_output_text(stderr))
+    output, _ = output_buffer.finish()
+    exit_code = api.exec_inspect(exec_id).get("ExitCode")
+    if not isinstance(exit_code, int):
+        raise DockerExecutionError(
+            "Could not determine whether the Node prerequisite completed."
+        )
+    return exit_code, output
 
 
 class _PersistentShell:
@@ -1201,13 +1445,9 @@ def _readme_improvements(
         )
         if step.status not in {"FAIL", "timeout", "environment"}:
             continue
+        if step.is_prerequisite:
+            continue
         if step.diagnosis is None:
-            if step.is_prerequisite:
-                suggestion = (
-                    "Document the Node.js and npm prerequisite for the mixed project."
-                )
-                if suggestion not in improvements:
-                    improvements.append(suggestion)
             continue
         title = step.diagnosis.title
         variable_match = re.fullmatch(r"Required environment variable (\S+) is missing", title)
@@ -1217,6 +1457,8 @@ def _readme_improvements(
             continue
         if title.startswith("The container image does not include "):
             runtime = title.removeprefix("The container image does not include ")
+            if runtime == "Node.js" and step.node_requirement_documented:
+                continue
             node_version = (
                 f" {node_engine}" if runtime == "Node.js" and node_engine else ""
             )
@@ -1240,8 +1482,6 @@ def _readme_improvements(
             suggestion = "Set expectations for setup duration and note any required inputs."
         elif title == "No compatible package version was found":
             suggestion = "Check that the README names a package version supported by this Python version."
-        elif step.is_prerequisite:
-            suggestion = "Document the Node.js and npm prerequisite for the mixed project."
         else:
             continue
         if suggestion not in improvements:
@@ -1294,6 +1534,12 @@ def _verdict(
     found_outside_section: bool,
     run_completed: bool,
 ) -> str:
+    if any(
+        step.diagnosis is not None
+        and step.diagnosis.title == _NETWORK_DISABLED_TITLE
+        for step in steps
+    ):
+        return _NETWORK_DISABLED_VERDICT
     readme_step_number = 0
     for step in steps:
         if step.is_prerequisite:
@@ -1528,6 +1774,8 @@ def run_commands(
     component_suggestions: Optional[list[str]] = None,
 ) -> RunResult:
     """Run commands sequentially in one resource-limited container."""
+    probed_variables: list[str] = []
+    node_version_warning: Optional[str] = None
     try:
         active_network_policy = NetworkPolicy(network_policy)
     except ValueError as exc:
@@ -1558,7 +1806,10 @@ def run_commands(
     container: Optional[docker.models.containers.Container] = None
     shell: Optional[_PersistentShell] = None
     root_shell: Optional[_PersistentShell] = None
+    prepared_node_image: Optional[str] = None
     work_size_enforcement = "not-applied"
+    preparation_failed = False
+    node_prerequisite_failed = False
 
     for step in steps:
         if (
@@ -1615,6 +1866,75 @@ def run_commands(
         except docker.errors.DockerException as exc:
             raise ImagePullError(f"Could not pull Docker image {image}: {exc}") from exc
 
+        node_prerequisite = next(
+            (
+                step
+                for step in steps
+                if step.is_prerequisite
+                and step.command.strip() == _NODE_PREREQUISITE_COMMAND
+            ),
+            None,
+        )
+        execution_image = image
+        if node_prerequisite is not None:
+            prerequisite_started = time.monotonic()
+            if active_network_policy == NetworkPolicy.OFF:
+                preparation = _NodeImagePreparation(
+                    image=None,
+                    output="Node.js could not be installed because networking is off",
+                )
+            else:
+                preparation = _prepare_node_image(
+                    client,
+                    image,
+                    cache,
+                    timeout_seconds=timeout_seconds,
+                )
+            node_prerequisite.elapsed = time.monotonic() - prerequisite_started
+            if preparation.image is not None:
+                execution_image = preparation.image
+                if not preparation.cached:
+                    prepared_node_image = preparation.image
+                node_prerequisite.status = "PASS"
+                node_prerequisite.exit_code = 0
+                node_prerequisite.output_tail = (
+                    "Node.js installed in a separate prerequisite container."
+                )
+                typer.echo(
+                    "[PASS] [setup-doctor prerequisite] "
+                    f"{_mask_secrets(node_prerequisite.command, secrets)} "
+                    f"({node_prerequisite.elapsed:.2f}s)"
+                )
+            else:
+                node_prerequisite_failed = True
+                node_prerequisite.status = "environment"
+                node_prerequisite.exit_code = 1
+                node_prerequisite.output_tail = "\n".join(
+                    preparation.output.splitlines()[-20:]
+                )
+                diagnosis = Diagnosis(
+                    title="Setup Doctor could not install Node.js in its sandbox",
+                    explanation=(
+                        "The isolated Node.js prerequisite did not complete; "
+                        "the README setup commands were not responsible for this failure."
+                    ),
+                    fix=(
+                        "Check Docker networking and the selected base image, then "
+                        "retry the setup-doctor run."
+                    ),
+                    confidence="hypothesis",
+                )
+                node_prerequisite.diagnosis = _report_failure(
+                    node_prerequisite.command,
+                    node_prerequisite.exit_code,
+                    preparation.output,
+                    node_prerequisite.elapsed,
+                    diagnosis_override=diagnosis,
+                    secrets=secrets,
+                    environment_failure=True,
+                    is_prerequisite=True,
+                )
+
         container_environment = {
             "PIP_PROGRESS_BAR": "off",
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
@@ -1661,7 +1981,7 @@ def run_commands(
 
         try:
             try:
-                container = client.containers.create(image, **container_options)
+                container = client.containers.create(execution_image, **container_options)
             except docker.errors.APIError as exc:
                 if not _storage_option_unsupported(exc):
                     raise
@@ -1671,48 +1991,42 @@ def run_commands(
                     "Docker storage-driver quotas are unavailable; "
                     f"/work will be monitored against {work_size_mb} MiB."
                 )
-                container = client.containers.create(image, **container_options)
+                container = client.containers.create(execution_image, **container_options)
             container.start()
             _ensure_setup_user(container)
-            # /work cannot be the working directory until this command creates it.
             mkdir_result = container.exec_run(
-                ["mkdir", "-p", "/work"],
+                ["mkdir", "-p", "-m", "0777", "/work"],
                 workdir="/",
                 user="0",
             )
             if mkdir_result.exit_code != 0:
-                details = _output_text(mkdir_result.output).strip()
-                raise DockerExecutionError(
-                    f"Could not create /work in the container: {details or 'mkdir failed'}"
-                )
+                raise ContainerPreparationError("could not create /work")
             if repo_archive is not None:
                 try:
                     copied = container.put_archive("/work", repo_archive)
                 except docker.errors.DockerException as exc:
-                    raise RepositoryError(
-                        f"Could not copy the repo into the container.\nDocker details: {exc}"
+                    raise ContainerPreparationError(
+                        "could not copy repository into the container"
                     ) from exc
                 if not copied:
-                    raise RepositoryError(
-                        "Could not copy the repo into the container.\n"
-                        "Docker details: put_archive returned no success."
+                    raise ContainerPreparationError(
+                        "could not copy repository into the container"
                     )
-            permission_paths = ["/work"]
             if cache:
-                permission_paths.extend(
-                    ["/home/sdoctor/.cache/pip", "/home/sdoctor/.npm"]
+                cache_result = container.exec_run(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        "mkdir -p /home/sdoctor/.cache/pip /home/sdoctor/.npm && "
+                        "chmod 0777 /home/sdoctor/.cache/pip /home/sdoctor/.npm",
+                    ],
+                    workdir="/",
+                    user="0",
                 )
-            permission_result = container.exec_run(
-                ["chmod", "-R", "a+rwX", *permission_paths],
-                workdir="/",
-                user="0",
-            )
-            if permission_result.exit_code != 0:
-                details = _output_text(permission_result.output).strip()
-                raise DockerExecutionError(
-                    "Could not make the setup workspace writable by sdoctor: "
-                    f"{details or 'chmod failed'}"
-                )
+                if cache_result.exit_code != 0:
+                    raise ContainerPreparationError(
+                        "could not prepare package cache directories"
+                    )
             if repo is not None:
                 typer.echo(
                     f"Copied {copied_file_count} "
@@ -1720,22 +2034,25 @@ def run_commands(
                     f"({copied_byte_count} bytes); skipped {skipped_file_count} "
                     f"{'file' if skipped_file_count == 1 else 'files'}."
                 )
+        except ContainerPreparationError:
+            raise
         except RepositoryError:
             raise
         except docker.errors.DockerException as exc:
-            raise DockerExecutionError(f"Could not prepare the Docker container: {exc}") from exc
+            raise ContainerPreparationError(
+                "could not initialize the container"
+            ) from exc
 
         try:
             shell = _PersistentShell(container, user=_SETUP_USER)
         except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
-            raise DockerExecutionError(
-                f"Could not start the persistent container shell: {exc}"
+            raise ContainerPreparationError(
+                "could not start the setup shell"
             ) from exc
         command_run_started_at = time.monotonic()
         current_directory = "."
         current_python_environment = "default"
         failed_contexts: list[tuple[str, str, bool, int]] = []
-        probed_variables: list[str] = []
         active_placeholders: set[str] = set()
         probe_attempts = 0
         installed_node_version = (
@@ -1748,6 +2065,22 @@ def run_commands(
         for index, step in enumerate(steps):
             if step.status != "Not run":
                 continue
+            if node_prerequisite_failed and (
+                step.component_type == "Node"
+                or re.match(
+                    r"^\s*(?:npm|npx|yarn|pnpm)(?:\s|$)",
+                    step.command,
+                    re.IGNORECASE,
+                )
+            ):
+                step.status = (
+                    "Not run (Node component not tested: prerequisite failed)"
+                )
+                typer.echo(
+                    f"[NOT RUN] {_mask_secrets(step.command, secrets)} "
+                    "(Node component not tested: prerequisite failed)"
+                )
+                continue
             active_shell = shell
             if step.is_prerequisite:
                 if root_shell is None:
@@ -1757,8 +2090,8 @@ def run_commands(
                         docker.errors.DockerException,
                         requests.exceptions.RequestException,
                     ) as exc:
-                        raise DockerExecutionError(
-                            f"Could not start the root prerequisite shell: {exc}"
+                        raise ContainerPreparationError(
+                            "could not start the root prerequisite shell"
                         ) from exc
                 active_shell = root_shell
             if keep_going and failed_contexts:
@@ -1903,6 +2236,7 @@ def run_commands(
                         result.diagnostic_output or result.output,
                         project_root=project_root,
                         readme_commands=commands,
+                        network_policy=active_network_policy.value,
                     )
 
                 variable = missing_environment_variable(
@@ -2012,8 +2346,15 @@ def run_commands(
 
             environment_failure = step.is_prerequisite or (
                 diagnosis is not None
-                and diagnosis.title.startswith(
-                    "The container image does not include "
+                and (
+                    diagnosis.title.startswith(
+                        "The container image does not include "
+                    )
+                    or diagnosis.title
+                    in {
+                        "The container has no network access (--network off)",
+                        "The container could not reach the network",
+                    }
                 )
             )
             step.status = (
@@ -2042,6 +2383,26 @@ def run_commands(
                 is_prerequisite=step.is_prerequisite,
                 used_placeholder_variables=step.used_placeholder_variables,
             )
+            if step.is_prerequisite:
+                for blocked_step in steps[index + 1 :]:
+                    if blocked_step.status != "Not run":
+                        continue
+                    if (
+                        blocked_step.component_type == "Node"
+                        or re.match(
+                            r"^\s*(?:npm|npx|yarn|pnpm)(?:\s|$)",
+                            blocked_step.command,
+                            re.IGNORECASE,
+                        )
+                    ):
+                        blocked_step.status = (
+                            "Not run (Node component not tested: prerequisite failed)"
+                        )
+                        typer.echo(
+                            f"[NOT RUN] {_mask_secrets(blocked_step.command, secrets)} "
+                            "(Node component not tested: prerequisite failed)"
+                        )
+                continue
             failed_contexts.append(
                 (
                     current_directory,
@@ -2071,6 +2432,9 @@ def run_commands(
                             )
                 break
         run_completed = True
+    except ContainerPreparationError:
+        preparation_failed = True
+        raise
     finally:
         if shell is not None:
             try:
@@ -2093,13 +2457,24 @@ def run_commands(
             except Exception as exc:
                 run_completed = False
                 typer.echo(f"Warning: could not remove Docker container: {exc}", err=True)
+        if prepared_node_image is not None and client is not None:
+            try:
+                client.images.remove(prepared_node_image, force=True)
+            except docker.errors.NotFound:
+                pass
+            except docker.errors.DockerException as exc:
+                run_completed = False
+                typer.echo(
+                    f"Warning: could not remove temporary Node prerequisite image: {exc}",
+                    err=True,
+                )
         if client is not None:
             try:
                 client.close()
             except Exception as exc:
                 run_completed = False
                 typer.echo(f"Warning: could not close Docker client: {exc}", err=True)
-        if report_path is not None:
+        if report_path is not None and not preparation_failed:
             write_report(
                 report_path,
                 steps,
@@ -2117,6 +2492,11 @@ def run_commands(
                 components=components,
                 component_results=component_results,
                 component_suggestions=component_suggestions,
+                verdict_override=(
+                    "Node component not tested: prerequisite failed"
+                    if node_prerequisite_failed
+                    else None
+                ),
             )
     if probed_variables:
         typer.echo(

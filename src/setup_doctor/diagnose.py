@@ -97,24 +97,13 @@ _RULES = [
     ),
     _Rule(
         re.compile(
-            r"Could not find a version that satisfies the requirement",
+            r"(?:Could not find a version that satisfies the requirement|"
+            r"No matching distribution found)",
             re.IGNORECASE,
         ),
         "No compatible package version was found",
         "pip could not find a release matching the requested package and environment.",
         "Check the package name and version, and confirm the Python version is supported.",
-        confidence="likely",
-    ),
-    _Rule(
-        re.compile(
-            r"(?:Temporary failure in name resolution|Name or service not known|"
-            r"Could not resolve host|Network is unreachable|"
-            r"Connection timed out|nodename nor servname provided)",
-            re.IGNORECASE,
-        ),
-        "Network or DNS failure",
-        "The container could not reach the package host to download a dependency.",
-        "Check the network and DNS configuration, then retry the command.",
         confidence="likely",
     ),
     _Rule(
@@ -452,8 +441,10 @@ def diagnose(
     output: str,
     project_root: Optional[Path] = None,
     readme_commands: Optional[list[str]] = None,
+    network_policy: Literal["on", "off"] = "on",
 ) -> Optional[Diagnosis]:
     """Return the first matching common failure diagnosis, if any."""
+    _ = command
     if exit_code not in {0, 124} and _MISSING_ENVIRONMENT_CONTEXT.search(output):
         variable = missing_environment_variable(output)
         if variable is not None:
@@ -529,6 +520,36 @@ def diagnose(
                 f"Install its PyPI package with: python -m pip install {package}",
                 confidence="confirmed",
             )
+
+    if exit_code not in {0, 124} and re.search(
+        r"(?:Temporary failure in name resolution|"
+        r"Failed to establish a new connection|"
+        r"Network is unreachable|Could not resolve host|"
+        r"Name or service not known|Temporary failure resolving|"
+        r"\bEAI_AGAIN\b|\bENOTFOUND\b|"
+        r"Connection timed out|nodename nor servname provided)",
+        output,
+        re.IGNORECASE,
+    ):
+        if network_policy == "off":
+            return Diagnosis(
+                title="The container has no network access (--network off)",
+                explanation=(
+                    "Container networking was disabled, so this command could not "
+                    "reach the package host."
+                ),
+                fix="Rerun with --network on to test steps that need downloads.",
+                confidence="likely",
+            )
+        return Diagnosis(
+            title="The container could not reach the network",
+            explanation=(
+                "The command's network or DNS error indicates that the container "
+                "could not reach the package host."
+            ),
+            fix="Check the host connection and Docker DNS, then retry the command.",
+            confidence="likely",
+        )
 
     for rule in _RULES:
         if rule.exit_codes:

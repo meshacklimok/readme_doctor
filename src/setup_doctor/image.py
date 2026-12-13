@@ -136,6 +136,7 @@ def _field_in_section(text: str, section: str, field: str) -> Optional[str]:
 
 def _has_python_files(project_root: Path) -> bool:
     for root, directories, filenames in os.walk(project_root):
+        _ = root
         directories[:] = [
             name for name in directories if name not in _SKIP_DIRECTORIES
         ]

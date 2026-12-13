@@ -3,6 +3,16 @@ import pytest
 from setup_doctor.diagnose import diagnose
 
 
+PIP_NETWORK_FAILURE_OUTPUT = (
+    "WARNING: Retrying after connection broken by 'Temporary failure in name "
+    "resolution'\n"
+    "WARNING: Retrying after connection broken by 'Failed to establish a new "
+    "connection'\n"
+    "ERROR: Could not find a version that satisfies the requirement requests\n"
+    "ERROR: No matching distribution found for requests"
+)
+
+
 @pytest.mark.parametrize(
     ("output", "title", "fix_fragment"),
     [
@@ -52,11 +62,6 @@ from setup_doctor.diagnose import diagnose
             "package name and version",
         ),
         (
-            "Temporary failure in name resolution",
-            "Network or DNS failure",
-            "DNS configuration",
-        ),
-        (
             "RuntimeError: SECRET_KEY environment variable is not set",
             "Required environment variable SECRET_KEY is missing",
             "--env SECRET_KEY=<value>",
@@ -90,6 +95,98 @@ def test_diagnoses_common_errors(output: str, title: str, fix_fragment: str) -> 
     assert result.title == title
     assert result.explanation
     assert fix_fragment in result.fix
+
+
+@pytest.mark.parametrize(
+    ("output", "network_policy", "title"),
+    [
+        (
+            PIP_NETWORK_FAILURE_OUTPUT,
+            "on",
+            "The container could not reach the network",
+        ),
+        (
+            PIP_NETWORK_FAILURE_OUTPUT,
+            "off",
+            "The container has no network access (--network off)",
+        ),
+        (
+            "npm ERR! request to https://registry.npmjs.org/example failed, "
+            "reason: getaddrinfo EAI_AGAIN registry.npmjs.org",
+            "on",
+            "The container could not reach the network",
+        ),
+        (
+            "npm ERR! request to https://registry.npmjs.org/example failed, "
+            "reason: getaddrinfo ENOTFOUND registry.npmjs.org",
+            "on",
+            "The container could not reach the network",
+        ),
+        (
+            "E: Failed to fetch package: Temporary failure resolving "
+            "'archive.ubuntu.com'",
+            "on",
+            "The container could not reach the network",
+        ),
+        (
+            "Failed to establish a new connection: Network is unreachable",
+            "on",
+            "The container could not reach the network",
+        ),
+        (
+            "Could not resolve host: example.org; Name or service not known",
+            "on",
+            "The container could not reach the network",
+        ),
+    ],
+)
+def test_network_errors_precede_package_version_diagnosis(
+    output: str, network_policy: str, title: str
+) -> None:
+    result = diagnose(
+        "pip install requests",
+        1,
+        output,
+        network_policy=network_policy,
+    )
+
+    assert result is not None
+    assert result.title == title
+    assert result.confidence == "likely"
+    assert "host connection" in result.fix or "network on" in result.fix
+
+
+def test_missing_package_version_without_network_errors_stays_version_diagnosis() -> None:
+    result = diagnose(
+        "pip install requests==99.99",
+        1,
+        "ERROR: Could not find a version that satisfies the requirement "
+        "requests==99.99\nERROR: No matching distribution found for requests",
+    )
+
+    assert result is not None
+    assert result.title == "No compatible package version was found"
+    assert "package name and version" in result.fix
+
+
+@pytest.mark.parametrize(
+    "network_error",
+    [
+        "Temporary failure in name resolution",
+        "Failed to establish a new connection",
+        "Network is unreachable",
+        "Could not resolve host",
+        "Name or service not known",
+        "getaddrinfo EAI_AGAIN registry.npmjs.org",
+        "getaddrinfo ENOTFOUND registry.npmjs.org",
+        "Temporary failure resolving 'archive.ubuntu.com'",
+    ],
+)
+def test_network_error_signals_are_recognized(network_error: str) -> None:
+    result = diagnose("install dependencies", 1, network_error)
+
+    assert result is not None
+    assert result.title == "The container could not reach the network"
 
 
 def test_diagnoses_timeout_using_exit_status() -> None:

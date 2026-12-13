@@ -4,7 +4,10 @@ import pytest
 from typer.testing import CliRunner
 
 from setup_doctor import extract_commands
-from setup_doctor.extract import extract_commands_with_fallback
+from setup_doctor.extract import (
+    extract_commands_with_fallback,
+    extract_commands_with_source,
+)
 from setup_doctor.cli import app
 
 
@@ -76,6 +79,7 @@ The project is installed elsewhere.
     "heading",
     [
         "Install",
+        "Installation",
         "Setup",
         "Getting Started",
         "Quickstart",
@@ -125,6 +129,48 @@ echo example
     assert extract_commands(readme) == ["echo usage"]
 
 
+def test_install_sections_take_precedence_over_usage_examples() -> None:
+    readme = """\
+# Usage
+```sh
+setup-doctor batch repos.txt
+setup-doctor clean
+```
+# Install
+```sh
+pip install example
+```
+"""
+
+    commands, fallback_section, _ = extract_commands_with_source(readme)
+
+    assert commands == ["pip install example"]
+    assert fallback_section is None
+
+
+def test_usage_section_is_used_only_when_no_preferred_section_has_commands(
+) -> None:
+    readme = """\
+# Usage
+```sh
+setup-doctor batch repos.txt
+```
+"""
+
+    commands, fallback_section, _ = extract_commands_with_source(readme)
+
+    assert commands == ["setup-doctor batch repos.txt"]
+    assert fallback_section == "usage"
+
+
+def test_setup_doctors_own_readme_does_not_select_batch_or_clean_examples() -> None:
+    readme_path = Path(__file__).parents[1] / "README.md"
+    commands = extract_commands(readme_path.read_text(encoding="utf-8"))
+
+    assert "setup-doctor batch repos.txt --yes-run-untrusted" not in commands
+    assert "setup-doctor clean" not in commands
+
+
 def test_extract_cli_notes_shell_blocks_outside_install_sections(tmp_path: Path) -> None:
     readme = tmp_path / "README.md"
     readme.write_text(
@@ -137,6 +183,23 @@ def test_extract_cli_notes_shell_blocks_outside_install_sections(tmp_path: Path)
     assert result.exit_code == 0
     assert "found outside an install section" in result.stdout
     assert "echo outside" in result.stdout
+
+
+def test_run_plan_labels_commands_from_usage_fallback(tmp_path: Path) -> None:
+    readme = tmp_path / "README.md"
+    readme.write_text(
+        "# Usage\n\n```sh\nnpm install\n```\n",
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        app,
+        ["run", str(readme), "--no-prereqs"],
+        input="n\n",
+    )
+
+    assert result.exit_code == 2
+    assert "1. npm install [from a usage section]" in result.stdout
 
 
 def test_collects_commands_from_multiple_code_blocks_in_order() -> None:

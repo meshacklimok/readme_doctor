@@ -9,6 +9,10 @@ extracts shell commands from common setup sections, runs them in order in one
 container by default, and reports failures with rule-based diagnoses and
 confidence labels. It does
 not use AI or send commands to a remote analysis service.
+It prefers `Install`/`Installation`, `Setup`, `Getting Started`, and
+`Quickstart` sections.
+Only when those contain no commands does it fall back to `Usage`, `Development`,
+or `Running` sections; fallback commands are labeled in the run plan.
 
 Docker must be installed and running. Commands run inside the container, not on
 the host. Use `--repo .` when the README's commands need files from the
@@ -133,16 +137,28 @@ after cleanup and writes partial results.
 ## Safety and options
 
 README commands share one persistent Bash session as the non-root `sdoctor`
-user; labelled setup-doctor prerequisites, such as the optional Node.js install,
-run separately as root. Known server/watch commands are skipped unless
-`--run-servers` is set. When `--repo` is supplied, matching `git clone` and
-following `cd` commands are skipped because the repository is already copied to
-`/work`.
+user. The optional Node.js prerequisite runs in a separate, short-lived
+container based on the selected image, with only the apt capabilities needed to
+install the packages; it receives no repository files, host environment, or
+mounts and does not run README commands. Its resulting local image is used by
+the fully hardened README-command container. With `--cache`, that image is
+reused for the same base image and prerequisite command; `setup-doctor clean`
+removes cached prerequisite images. Without `--cache`, the temporary image is
+removed after the run. `--network off` skips this prerequisite and marks Node
+steps as not tested; Python and other independent component steps can still
+run. Known server/watch commands are skipped unless `--run-servers` is set.
+When `--repo` is supplied, matching `git clone` and following `cd` commands are
+skipped because the repository is already copied to `/work`. Repository archive
+entries are assigned to `sdoctor` with readable directory/file modes and
+original executable bits preserved; setup-doctor does not recursively change
+permissions on `/work` inside the container.
 
 Each command has a 300-second timeout by default. Use `--timeout` to change
 that limit, and `--total-timeout` to cap the total time spent running setup
 commands. When a command times out, setup-doctor distinguishes active output
-from commands that have gone quiet. Progress bars and repeated output are
+from commands that have gone quiet. It retains at most 200 output lines per
+step, prints the last 20, and includes the last 15 in Markdown reports.
+Repeated path-based errors are collapsed and counted. Progress bars are
 collapsed in reports. Interactive terminals show a single elapsed-time line;
 non-interactive runs stay quiet.
 
@@ -207,9 +223,14 @@ README** list. Suggestions are informational only and are never run.
 For a mixed Python and Node project, setup-doctor offers a labelled prerequisite
 step to install Node.js and npm from the distribution packages when the selected
 image does not include Node. The step appears before the README commands and is
-run only after confirming the plan; use `--no-prereqs` to omit it. If
-`package.json` declares a newer Node version than the container provides, the
-report includes a runtime warning.
+run only after confirming the plan; use `--no-prereqs` to omit it. Apt runs in a
+separate prep container with `CHOWN`, `SETUID`, `SETGID`, `DAC_OVERRIDE`, and
+`FOWNER` added to its dropped capabilities, while retaining
+`no-new-privileges`, resource limits, and non-privileged operation. The main
+container drops all capabilities. If this prerequisite fails, Node steps are
+not tested and unrelated components continue. If `package.json` declares a
+newer Node version than the container provides, the report includes a runtime
+warning.
 
 Use `--cache` to persist pip and npm download caches in named Docker volumes.
 These caches are not stored in host folders. Remove the caches and any
@@ -234,6 +255,29 @@ Useful options:
 - `--env KEY=VALUE`: explicitly pass an environment variable (repeatable).
 - `--env-file PATH`: explicitly read variables from a file of `KEY=VALUE` lines.
 - `--probe-env`: retry missing-variable failures with bounded placeholders.
+
+## Threat model
+
+setup-doctor reduces the chance that README setup commands modify the host:
+repository contents are copied into `/work` rather than mounted, host
+environment variables are not forwarded, commands run as a non-root user with
+all capabilities dropped, and the container has CPU, memory, process, temporary
+filesystem, and workspace-size limits. Known unsafe commands are skipped by
+default, and setup-doctor removes its containers and non-cached prerequisite
+images after a run.
+
+Docker is not a perfect sandbox. A container shares the host kernel, so kernel
+vulnerabilities or container-runtime flaws may allow escape. With
+`--network on` (the default), README commands can access the network. The
+separate Node prerequisite container has the limited apt capabilities described
+above and network access to install Node; it receives no repository files or
+user-supplied environment. `--cache` intentionally retains the resulting local
+Node image until `setup-doctor clean`.
+
+For untrusted repositories, prefer `--network off` (Node-dependent components
+will be reported as not tested), or run setup-doctor inside a disposable VM or
+isolated CI runner. Do not rely on Docker alone to safely run code from a
+repository you do not trust.
 - `--keep-going`: run later steps that are independent of a failure.
 - `--no-prereqs`: omit the optional Node.js/npm prerequisite step.
 - `--network on|off`: select container networking (`on` by default).
@@ -272,6 +316,14 @@ Every diagnosis includes confidence in the CLI, Markdown report, and JSON.
 For example, `No module named X` is confirmed by the output, while a timeout
 without recent output is a hypothesis; explanations at lower confidence are
 not presented as established causes.
+
+Network and DNS errors take precedence over package-version messages that pip
+may print after it cannot reach its index. With `--network off`, these failures
+are environment problems and the verdict says that download-dependent steps
+were not tested; they do not produce README package/version suggestions. With
+networking on, the likely cause is reported as a container connectivity issue,
+with a prompt to check the host connection and Docker DNS. A package-version
+diagnosis is used when the output has no network errors.
 
 ## Threat model
 

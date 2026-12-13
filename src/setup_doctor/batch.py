@@ -1,5 +1,7 @@
 """Run setup checks sequentially across public Git repositories."""
 
+from __future__ import annotations
+
 import re
 import subprocess
 import tempfile
@@ -8,7 +10,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, field
 from io import StringIO
 from pathlib import Path
-from typing import Optional
 from urllib.parse import urlsplit
 
 from setup_doctor.diagnose import DiagnosisConfidence
@@ -26,7 +27,6 @@ from setup_doctor.runner import (
     plan_steps,
     run_commands,
 )
-
 
 _README_NAMES = ("README.md", "README.rst", "readme.md")
 _LOCAL_PATH = re.compile(
@@ -68,13 +68,13 @@ class BatchRepoResult:
     skipped: int
     environment: int
     verdict: str
-    first_failing_step: Optional[str]
+    first_failing_step: str | None
     diagnosis_title: str
     total_duration: float
     network_policy: str = "on"
-    diagnosis_confidence: Optional[DiagnosisConfidence] = None
-    skip_reason: Optional[str] = None
-    tool_error: Optional[str] = None
+    diagnosis_confidence: DiagnosisConfidence | None = None
+    skip_reason: str | None = None
+    tool_error: str | None = None
 
 
 @dataclass
@@ -84,7 +84,7 @@ class _RepoState:
     steps: list[StepResult] = field(default_factory=list)
 
 
-def read_repository_urls(path: Path, limit: Optional[int] = None) -> list[str]:
+def read_repository_urls(path: Path, limit: int | None = None) -> list[str]:
     """Read and validate selected HTTPS Git URLs from a text file."""
     lines = path.read_text(encoding="utf-8").splitlines()
     entries = [
@@ -123,7 +123,7 @@ def read_repository_urls(path: Path, limit: Optional[int] = None) -> list[str]:
     return urls
 
 
-def sanitize_text(text: str, local_root: Optional[Path] = None) -> str:
+def sanitize_text(text: str, local_root: Path | None = None) -> str:
     """Redact common secret formats and host-local paths from report text."""
     if local_root is not None:
         root = str(local_root.resolve())
@@ -160,7 +160,7 @@ def _clone_repository(url: str, destination: Path, timeout: float) -> None:
         raise BatchToolError(f"Could not start git clone: {exc.strerror or exc}") from exc
 
 
-def _readme_path(root: Path) -> Optional[Path]:
+def _readme_path(root: Path) -> Path | None:
     return next(
         (root / name for name in _README_NAMES if (root / name).is_file()),
         None,
@@ -178,7 +178,7 @@ def _step_counts(steps: list[StepResult]) -> tuple[int, int, int, int]:
 def _first_failure(
     steps: list[StepResult],
     local_root: Path,
-) -> tuple[Optional[str], str]:
+) -> tuple[str | None, str]:
     readme_step_number = 0
     for step in steps:
         if step.is_prerequisite:
@@ -198,7 +198,7 @@ def _first_failure(
 
 def _first_failure_confidence(
     steps: list[StepResult],
-) -> Optional[DiagnosisConfidence]:
+) -> DiagnosisConfidence | None:
     return next(
         (
             step.diagnosis.confidence
@@ -279,7 +279,7 @@ def _result_from_steps(
 def _tool_error_result(
     repo: str,
     state: _RepoState,
-    local_root: Optional[Path],
+    local_root: Path | None,
     error: str,
     duration: float,
     network_policy: str,
@@ -318,7 +318,7 @@ def _run_repository(
     keep_going: bool,
     network_policy: str,
     work_size_mb: int,
-) -> tuple[Optional[BatchRepoResult], list[dict[str, object]]]:
+) -> tuple[BatchRepoResult | None, list[dict[str, object]]]:
     _clone_repository(repo, checkout, timeout)
     readme = _readme_path(checkout)
     if readme is None:
@@ -531,8 +531,10 @@ def render_markdown(payload: dict[str, object]) -> str:
             f"- Network policy: {payload['network_policy']}",
             f"- Repos passed fully: {summary['repos_passed_fully']}",
             f"- Broke at a README step: {summary['repos_broke_at_readme_step']}",
-            "- Had environment problems: "
-            f"{summary['repos_with_environment_problems']}",
+            (
+                "- Had environment problems: "
+                f"{summary['repos_with_environment_problems']}"
+            ),
             f"- Had no setup commands: {summary['repos_with_no_commands']}",
             f"- Skipped without a README: {summary['repos_skipped_without_readme']}",
             f"- Tool errors: {summary['tool_errors']}",
@@ -551,9 +553,11 @@ def render_markdown(payload: dict[str, object]) -> str:
         for error in unknown:
             lines.extend(
                 [
-                    f"- **{_markdown_cell(error['repo'])}**, step "
-                    f"{_markdown_cell(error['step'])}: "
-                    f"`{_markdown_cell(error['command'])}`",
+                    (
+                        f"- **{_markdown_cell(error['repo'])}**, step "
+                        f"{_markdown_cell(error['step'])}: "
+                        f"`{_markdown_cell(error['command'])}`"
+                    ),
                     "",
                     "  ```text",
                     *[
@@ -590,8 +594,8 @@ def run_batch(
     for repo in repos:
         started = time.monotonic()
         state = _RepoState()
-        checkout: Optional[Path] = None
-        result: Optional[BatchRepoResult] = None
+        checkout: Path | None = None
+        result: BatchRepoResult | None = None
         unknown: list[dict[str, object]] = []
         try:
             with tempfile.TemporaryDirectory(prefix="setup-doctor-batch-") as directory:
@@ -624,7 +628,7 @@ def run_batch(
             )
             interrupted = True
             break
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             results.append(
                 _tool_error_result(
                     repo,

@@ -22,7 +22,8 @@ def _repos_file(tmp_path: Path, *lines: str) -> Path:
 def _mock_git_clone(monkeypatch, readme_for_url=None) -> list[str]:
     cloned: list[str] = []
 
-    def clone(command, **kwargs):
+    def clone(command, **_kwargs):
+        _ = _kwargs
         assert command[:4] == ["git", "clone", "--depth", "1"]
         url = command[4]
         checkout = Path(command[5])
@@ -50,6 +51,7 @@ def _mock_successful_runner(
     checked: list[str] = []
 
     def run_commands(commands, image, repo, step_results, **kwargs):
+        _ = (commands, image)
         checked.append(repo)
         if network_policies is not None:
             network_policies.append(kwargs["network_policy"])
@@ -246,9 +248,10 @@ def test_batch_ctrl_c_writes_partial_results_and_stops(
     ]
     clone_count = 0
 
-    def clone(command, **kwargs):
+    def clone(command, **_kwargs):
         nonlocal clone_count
         clone_count += 1
+        _ = _kwargs
         if clone_count == 2:
             raise KeyboardInterrupt
         checkout = Path(command[-1])

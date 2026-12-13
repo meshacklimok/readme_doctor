@@ -45,19 +45,19 @@ class FakeContainer:
                 exit_code=0 if self.node_version is not None else 127,
                 output=self.node_version or b"",
             )
-        if command[:2] == ["/bin/sh", "-c"]:
+        if command[:2] == ["/bin/sh", "-c"] and "/etc/passwd" in command[2]:
             self.events.append("user-create")
             assert user == "0"
             self.user_created = True
             return SimpleNamespace(exit_code=0, output=b"")
-        if command == ["mkdir", "-p", "/work"]:
+        if command[:2] == ["/bin/sh", "-c"]:
+            self.events.append("cache-dirs")
+            assert user == "0"
+            return SimpleNamespace(exit_code=0, output=b"")
+        if command == ["mkdir", "-p", "-m", "0777", "/work"]:
             self.events.append("mkdir")
             assert workdir == "/" and user == "0"
             self.work_directory_ready = True
-            return SimpleNamespace(exit_code=0, output=b"")
-        if command[:3] == ["chmod", "-R", "a+rwX"]:
-            self.events.append("chmod")
-            assert self.work_directory_ready and user == "0"
             return SimpleNamespace(exit_code=0, output=b"")
         if command == ["du", "-sk", "/work"]:
             self.events.append("du")
@@ -136,7 +136,8 @@ class FakeInteractiveSocket:
         self.closed = False
         self.blocked = False
 
-    def settimeout(self, timeout: Optional[float]) -> None:
+    def settimeout(self, _timeout: Optional[float]) -> None:
+        _ = _timeout
         pass
 
     def sendall(self, data: bytes) -> None:
@@ -175,7 +176,6 @@ class FakeInteractiveSocket:
 class FakeClient:
     def __init__(self, container: FakeContainer) -> None:
         self.container = container
-        self.pulled_images: list[str] = []
         self.create_options: dict[str, object] = {}
         self.create_calls: list[dict[str, object]] = []
         self.create_errors: list[Exception] = []
@@ -183,7 +183,7 @@ class FakeClient:
         self.leftover_containers: list[FakeContainer] = []
         self.container_list_options: dict[str, object] = {}
         self.api = container.client.api
-        self.images = SimpleNamespace(pull=self.pulled_images.append)
+        self.images = FakeImages()
         self.containers = SimpleNamespace(
             create=self._create_container,
             list=self._list_containers,
@@ -232,6 +232,141 @@ class FakeVolumes:
         return volume
 
 
+class FakeImage:
+    def __init__(
+        self,
+        image_id: str,
+        labels: Optional[dict[str, str]] = None,
+    ) -> None:
+        self.id = image_id
+        self.attrs = {"Config": {"Labels": labels or {}}}
+
+
+class FakeImages:
+    def __init__(self) -> None:
+        self.pulled: list[str] = []
+        self.items: list[FakeImage] = []
+        self.removed: list[str] = []
+        self.list_filters: list[dict[str, object]] = []
+
+    def pull(self, image: str) -> None:
+        self.pulled.append(image)
+
+    def list(
+        self,
+        filters: Optional[dict[str, str]] = None,
+    ) -> list[FakeImage]:
+        self.list_filters.append({"filters": filters or {}})
+        return self.items
+
+    def get(self, image: str) -> FakeImage:
+        match = next((item for item in self.items if item.id == image), None)
+        if match is None:
+            raise docker.errors.ImageNotFound("image not found")
+        return match
+
+    def remove(self, image: str, force: bool) -> None:
+        assert force
+        self.removed.append(image)
+        self.items[:] = [item for item in self.items if item.id != image]
+
+
+class FakePrepContainer:
+    def __init__(self, client: "FakePrepClient") -> None:
+        self.client = client
+        self.id = f"prep-container-{len(client.prep_containers) + 1}"
+        self.started = False
+        self.removed = False
+        self.exec_options: dict[str, object] = {}
+        self.commit_options: dict[str, object] = {}
+
+    def start(self) -> None:
+        self.started = True
+
+    def exec_run(
+        self,
+        command: list[str],
+        workdir: str,
+        user: Optional[str] = None,
+        demux: bool = False,
+    ) -> SimpleNamespace:
+        self.exec_options = {
+            "command": command,
+            "workdir": workdir,
+            "user": user,
+            "demux": demux,
+        }
+        return SimpleNamespace(
+            exit_code=0,
+            output=(b"node installed\n", b""),
+        )
+
+    def commit(
+        self,
+        repository: str,
+        tag: str,
+        changes: list[str],
+    ) -> FakeImage:
+        self.commit_options = {
+            "repository": repository,
+            "tag": tag,
+            "changes": changes,
+        }
+        full_tag = f"{repository}:{tag}"
+        labels = {
+            entry.removeprefix("LABEL ").split("=", maxsplit=1)[0]:
+            entry.split("=", maxsplit=1)[1]
+            for entry in changes
+        }
+        image = FakeImage(full_tag, labels)
+        self.client.images.items.append(image)
+        return image
+
+    def remove(self, force: bool) -> None:
+        assert force
+        self.removed = True
+
+
+class FakePrepClient:
+    def __init__(self) -> None:
+        self.images = FakeImages()
+        self.api = FakePrepAPI()
+        self.create_options: list[dict[str, object]] = []
+        self.prep_containers: list[FakePrepContainer] = []
+        self.containers = SimpleNamespace(create=self._create_container)
+
+    def _create_container(self, image: str, **kwargs: object) -> FakePrepContainer:
+        self.create_options.append({"image": image, **kwargs})
+        container = FakePrepContainer(self)
+        self.prep_containers.append(container)
+        return container
+
+
+class FakePrepAPI:
+    def __init__(self) -> None:
+        self.exec_options: dict[str, object] = {}
+        self.exec_id = "prep-exec"
+        self.output_chunks = [(b"node installed\n", b"")]
+
+    def exec_create(self, container_id: str, **kwargs: object) -> dict[str, str]:
+        self.exec_options = {"container_id": container_id, **kwargs}
+        return {"Id": self.exec_id}
+
+    def exec_start(
+        self,
+        exec_id: str,
+        stream: bool,
+        demux: bool,
+    ) -> list[tuple[bytes, bytes]]:
+        assert exec_id == self.exec_id
+        assert stream and demux
+        return self.output_chunks
+
+    def exec_inspect(self, exec_id: str) -> dict[str, int]:
+        assert exec_id == self.exec_id
+        return {"ExitCode": 0}
+
+
 def _readme(tmp_path, commands: str = "echo first\necho second") -> str:
     path = tmp_path / "README.md"
     path.write_text(f"# Install\n\n```sh\n{commands}\n```\n", encoding="utf-8")
@@ -267,14 +402,13 @@ def test_run_reports_all_steps_passing_and_reuses_container(tmp_path, monkeypatc
     assert "PS2=''" in client.api.create_options["cmd"][4]
     assert "PROMPT_COMMAND=''" in client.api.create_options["cmd"][4]
     assert "VIRTUAL_ENV_DISABLE_PROMPT=1" in client.api.create_options["cmd"][4]
-    assert client.pulled_images == ["python:3.12-slim"]
+    assert client.images.pulled == ["python:3.12-slim"]
     assert client.create_options["command"] == ["sleep", "infinity"]
-    assert container.events[:5] == [
+    assert container.events[:4] == [
         "create",
         "start",
         "user-create",
         "mkdir",
-        "chmod",
     ]
     assert client.create_options["mem_limit"] == "1g"
     assert client.create_options["nano_cpus"] == 1_000_000_000
@@ -317,7 +451,7 @@ def test_run_auto_selects_python_image_and_explains_choice(tmp_path, monkeypatch
         "Using Docker image python:3.11-slim "
         "(selected from the .python-version file.)"
     ) in result.stdout
-    assert client.pulled_images == ["python:3.11-slim"]
+    assert client.images.pulled == ["python:3.11-slim"]
 
 
 def test_network_off_is_reported_and_disables_container_networking(
@@ -358,7 +492,18 @@ def test_network_off_explains_network_dependent_command_failure(
     tmp_path, monkeypatch
 ) -> None:
     container = FakeContainer(
-        [_result(1, b"Temporary failure in name resolution\n")]
+        [
+            _result(
+                1,
+                b"WARNING: Retrying after connection broken by "
+                b"'Temporary failure in name resolution'\n"
+                b"WARNING: Retrying after connection broken by "
+                b"'Failed to establish a new connection'\n"
+                b"ERROR: Could not find a version that satisfies the "
+                b"requirement requests\n"
+                b"ERROR: No matching distribution found for requests\n",
+            )
+        ]
     )
     client = FakeClient(container)
     monkeypatch.setattr(runner, "_create_client", lambda: client)
@@ -377,11 +522,103 @@ def test_network_off_explains_network_dependent_command_failure(
     )
     payload = json.loads(result.stdout)
 
-    assert result.exit_code == 1
-    assert payload["steps"][0]["diagnosis"]["title"] == "Network or DNS failure"
+    assert result.exit_code == 2
+    assert payload["steps"][0]["diagnosis"]["title"] == (
+        "The container has no network access (--network off)"
+    )
     assert payload["steps"][0]["diagnosis"]["confidence"] == "likely"
+    assert payload["steps"][0]["status"] == "environment"
     assert payload["network_policy"] == "off"
-    assert "cannot access the network" in result.stderr
+    assert payload["verdict"] == (
+        "Setup incomplete: network disabled; steps that need downloads were not tested"
+    )
+    assert payload["what_to_fix_in_readme"] == []
+
+
+def test_network_off_verdict_is_preserved_in_per_component_mode(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "project"
+    backend = project / "backend"
+    backend.mkdir(parents=True)
+    (backend / "requirements.txt").write_text("requests\n", encoding="utf-8")
+    readme = project / "README.md"
+    readme.write_text(
+        "# Install\n\n```sh\npip install -r backend/requirements.txt\n```\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer(
+        [
+            _result(
+                1,
+                b"Temporary failure in name resolution\n"
+                b"ERROR: Could not find a version that satisfies the "
+                b"requirement requests\n",
+            )
+        ]
+    )
+    monkeypatch.setattr(runner, "_create_client", lambda: FakeClient(container))
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(readme),
+            "--repo",
+            str(project),
+            "--per-component",
+            "--network",
+            "off",
+            "--yes",
+            "--format",
+            "json",
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 2
+    assert payload["verdict"] == (
+        "Setup incomplete: network disabled; steps that need downloads were not tested"
+    )
+    assert payload["component_results"][0]["verdict"] == payload["verdict"]
+    assert payload["what_to_fix_in_readme"] == []
+
+
+def test_network_failure_with_network_enabled_is_an_environment_problem(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer(
+        [
+            _result(
+                1,
+                b"npm ERR! getaddrinfo EAI_AGAIN registry.npmjs.org\n",
+            )
+        ]
+    )
+    monkeypatch.setattr(runner, "_create_client", lambda: FakeClient(container))
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "npm install"),
+            "--no-prereqs",
+            "--yes",
+            "--format",
+            "json",
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 2
+    assert payload["steps"][0]["status"] == "environment"
+    assert payload["steps"][0]["diagnosis"]["title"] == (
+        "The container could not reach the network"
+    )
+    assert payload["steps"][0]["diagnosis"]["confidence"] == "likely"
+    assert "host connection and Docker DNS" in payload["steps"][0]["diagnosis"]["fix"]
+    assert payload["what_to_fix_in_readme"] == []
+    assert payload["verdict"] == "Setup incomplete: environment or prerequisite problem"
 
 
 def test_component_execution_starts_each_step_in_its_attributed_directory(
@@ -1063,6 +1300,104 @@ def test_output_buffer_collapses_progress_and_repeated_lines() -> None:
     assert captured == "Downloading 100%\nInstalling package"
 
 
+def test_output_buffer_caps_lines_and_collapses_path_floods() -> None:
+    capped_output = runner._OutputBuffer()
+    capped_output.add("".join(f"line {index}\n" for index in range(250)))
+    capped, _ = capped_output.finish()
+    assert len(capped_output.lines) == 200
+    assert capped.splitlines()[0] == "line 50"
+    assert capped.splitlines()[-1] == "line 249"
+
+    output = runner._OutputBuffer()
+    repeated = "".join(
+        f"chmod: changing permissions of '/work/tree/file-{index}': "
+        "Operation not permitted\n"
+        for index in range(1204)
+    )
+    output.add(repeated)
+
+    captured, _ = output.finish()
+
+    assert len(output.lines) == 200
+    assert (
+        "chmod: changing permissions of ...: Operation not permitted "
+        "(repeated 1,204 times)"
+    ) in captured
+    assert captured.count("chmod: changing permissions") == 1
+
+
+def test_repository_archive_assigns_setup_user_ownership_and_safe_modes(
+    tmp_path,
+) -> None:
+    repo = tmp_path / "repo"
+    nested = repo / "nested" / "deeper"
+    nested.mkdir(parents=True)
+    script = repo / "script.sh"
+    script.write_text("#!/bin/sh\necho ready\n", encoding="utf-8")
+    script.chmod(0o755)
+    (nested / "data.txt").write_text("data\n", encoding="utf-8")
+
+    archive_data, _, _, _ = runner._archive_directory(repo)
+
+    with tarfile.open(fileobj=io.BytesIO(archive_data), mode="r") as archive:
+        members = {member.name: member for member in archive.getmembers()}
+
+    assert members["."].isdir()
+    assert members["."].uid == runner._SETUP_UID
+    assert members["."].gid == runner._SETUP_GID
+    assert members["."].uname == "sdoctor"
+    assert members["."].gname == "sdoctor"
+    assert members["."].mode == 0o755
+    assert members["nested"].mode == 0o755
+    assert members["nested/deeper"].mode == 0o755
+    assert members["script.sh"].mode == 0o755
+    assert members["nested/deeper/data.txt"].mode == 0o644
+    assert all(
+        member.uid == runner._SETUP_UID and member.gid == runner._SETUP_GID
+        for member in members.values()
+    )
+
+
+def test_container_preparation_failure_stops_before_readme_and_has_no_verdict(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    container = FakeContainer([])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    def fail_user_creation(_: FakeContainer) -> None:
+        raise runner.ContainerPreparationError("could not create the sdoctor user")
+
+    monkeypatch.setattr(
+        runner,
+        "_ensure_setup_user",
+        fail_user_creation,
+    )
+    report_path = tmp_path / "preparation-error.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo must-not-run"),
+            "--yes",
+            "--report",
+            str(report_path),
+        ],
+    )
+
+    assert result.exit_code == 3
+    assert result.output.count("Setup Doctor could not prepare the container:") == 1
+    assert "could not create the sdoctor user" in result.output
+    assert "Verdict:" not in result.output
+    assert "[FAIL]" not in result.output
+    assert not container.commands
+    assert not report_path.exists()
+    assert container.removed
+    assert client.closed
+
+
 def test_live_progress_updates_only_when_enabled(monkeypatch) -> None:
     messages: list[tuple[str, bool, bool]] = []
 
@@ -1366,7 +1701,34 @@ def test_missing_runtime_is_environment_in_json_and_not_a_readme_failure(
     assert payload["summary"]["failed"] == 0
     assert payload["summary"]["environment"] == 1
     assert payload["verdict"] == "Setup incomplete: environment or prerequisite problem"
-    assert "State that Node.js is required." in payload["what_to_fix_in_readme"]
+    assert "State that Node.js is required." not in payload["what_to_fix_in_readme"]
+
+
+def test_node_requirement_suggestion_is_gated_by_readme_mentions() -> None:
+    missing_runtime = runner.Diagnosis(
+        title="The container image does not include Node.js",
+        explanation="Node.js is unavailable.",
+        fix="Choose an image with Node.js.",
+        confidence="confirmed",
+    )
+    undocumented = runner.StepResult(
+        command="run frontend setup",
+        status="environment",
+        diagnosis=missing_runtime,
+    )
+    documented = runner.StepResult(
+        command="npm install",
+        status="environment",
+        diagnosis=missing_runtime,
+        node_requirement_documented=True,
+    )
+
+    assert "State that Node.js is required." in runner._readme_improvements(
+        [undocumented]
+    )
+    assert "State that Node.js is required." not in runner._readme_improvements(
+        [documented]
+    )
 
 
 def test_mixed_python_node_project_lists_and_runs_node_prerequisite(
@@ -1385,6 +1747,20 @@ def test_mixed_python_node_project_lists_and_runs_node_prerequisite(
     container = FakeContainer([_result(0), _result(0), _result(0)])
     client = FakeClient(container)
     monkeypatch.setattr(runner, "_create_client", lambda: client)
+    monkeypatch.setattr(
+        runner,
+        "_prepare_node_image",
+        lambda client, base_image, cache, **kwargs: (
+            runner._NodeImagePreparation(
+                image="setup-doctor/node-prerequisite:test"
+            )
+            if client is not None
+            and base_image == "python:3.12-slim"
+            and not cache
+            and kwargs == {"timeout_seconds": 300}
+            else runner._NodeImagePreparation(image=None, output="unexpected input")
+        ),
+    )
     report_path = tmp_path / "prerequisite.md"
 
     result = CliRunner().invoke(
@@ -1402,9 +1778,13 @@ def test_mixed_python_node_project_lists_and_runs_node_prerequisite(
     report = report_path.read_text(encoding="utf-8")
 
     assert result.exit_code == 0
-    assert "1. [setup-doctor prerequisite] apt-get update && apt-get install -y" in result.stdout
+    assert (
+        "apt-get update && apt-get install -y --no-install-recommends nodejs npm"
+        in result.stdout
+    )
     assert "[PASS] [setup-doctor prerequisite] apt-get update" in result.stdout
-    assert container.commands[0].lstrip().startswith("apt-get update")
+    assert all("apt-get" not in command for command in container.commands)
+    assert client.create_options["image"] == "setup-doctor/node-prerequisite:test"
     assert "## Step 1: PASS ([setup-doctor prerequisite])" in report
     assert "Verdict: README steps passed" in result.stdout
 
@@ -1630,6 +2010,7 @@ def test_cd_that_leaves_repo_is_skipped(command: str, tmp_path) -> None:
 def test_repo_subpath_cd_is_rewritten_and_listed_before_confirmation(
     tmp_path, monkeypatch
 ) -> None:
+    _ = monkeypatch
     repo = tmp_path / "project"
     (repo / "frontend").mkdir(parents=True)
 
@@ -1950,7 +2331,8 @@ def test_allow_unsafe_still_skips_root_removal_without_docker(
 
 
 def test_incomplete_run_has_no_verdict_and_exits_nonzero(tmp_path, monkeypatch) -> None:
-    def incomplete_run(*args, **kwargs) -> runner.RunResult:
+    def incomplete_run(*_args, **_kwargs) -> runner.RunResult:
+        _ = (_args, _kwargs)
         return runner.RunResult(
             steps=[
                 runner.StepResult(command="echo first", status="PASS", exit_code=0),
@@ -1971,7 +2353,8 @@ def test_incomplete_run_has_no_verdict_and_exits_nonzero(tmp_path, monkeypatch) 
 def test_internal_error_prints_message_and_reports_not_run_steps(
     tmp_path, monkeypatch
 ) -> None:
-    def fail_run(*args, **kwargs):
+    def fail_run(*_args, **_kwargs):
+        _ = (_args, _kwargs)
         raise RuntimeError("unexpected runner bug")
 
     monkeypatch.setattr(cli, "run_commands", fail_run)
@@ -1988,6 +2371,162 @@ def test_internal_error_prints_message_and_reports_not_run_steps(
     assert "Traceback" not in result.output
     assert "## Step 1: Not run" in report
     assert "Verdict: Setup incomplete: environment or prerequisite problem" in report
+
+
+def test_full_pipeline_without_probe_env_handles_early_repository_failure(
+    tmp_path, monkeypatch
+) -> None:
+    report_path = tmp_path / "early-failure.md"
+    client = FakeClient(FakeContainer([]))
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo hello"),
+            "--repo",
+            str(tmp_path / "missing-repository"),
+            "--report",
+            str(report_path),
+            "--yes",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "Repository path is not a directory" in result.output
+    assert "cannot access local variable 'probed_variables'" not in result.output
+    assert "Setup Doctor hit an internal error" not in result.output
+    assert report_path.is_file()
+
+
+def test_failed_node_prerequisite_does_not_block_python_component(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "mixed"
+    backend = project / "backend"
+    frontend = project / "frontend"
+    backend.mkdir(parents=True)
+    frontend.mkdir()
+    (backend / "requirements.txt").write_text("example\n", encoding="utf-8")
+    (frontend / "package.json").write_text("{}", encoding="utf-8")
+    readme = project / "README.md"
+    readme.write_text(
+        "# Install\n\n```sh\n"
+        "pip install -r backend/requirements.txt\n"
+        "npm install\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer([_result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    monkeypatch.setattr(
+        runner,
+        "_prepare_node_image",
+        lambda client, base_image, cache, **kwargs: (
+            runner._NodeImagePreparation(
+                image=None,
+                output="apt: Permission denied while configuring packages",
+            )
+            if client is not None
+            and base_image == "python:3.12-slim"
+            and not cache
+            and kwargs == {"timeout_seconds": 300}
+            else runner._NodeImagePreparation(image=None, output="unexpected input")
+        ),
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(readme),
+            "--repo",
+            str(project),
+            "--per-component",
+            "--yes",
+            "--format",
+            "json",
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 2
+    assert payload["component_results"], result.output
+    assert payload["component_results"][0]["verdict"] == "README steps passed"
+    assert payload["component_results"][1]["verdict"] == (
+        "Node component not tested: prerequisite failed"
+    )
+    assert "Node component not tested: prerequisite failed" in payload["verdict"]
+    assert payload["steps"][0]["status"] == "PASS"
+    prerequisite = next(
+        step for step in payload["steps"] if step["is_prerequisite"]
+    )
+    assert prerequisite["diagnosis"]["title"] == (
+        "Setup Doctor could not install Node.js in its sandbox"
+    )
+    assert prerequisite["diagnosis"]["confidence"] != "confirmed"
+    assert "Permission denied" not in prerequisite["diagnosis"]["title"]
+    assert all(
+        "Node.js and npm prerequisite" not in suggestion
+        for suggestion in payload["what_to_fix_in_readme"]
+    )
+    assert any("pip install -r" in command for command in container.commands)
+    assert all("npm install" not in command for command in container.commands)
+
+
+def test_network_off_skips_node_prerequisite_with_clear_reason(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "frontend"
+    project.mkdir()
+    (project / "package.json").write_text("{}", encoding="utf-8")
+    readme = project / "README.md"
+    readme.write_text("# Install\n\n```sh\nnpm install\n```\n", encoding="utf-8")
+    client = FakeClient(FakeContainer([]))
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    def unexpected_prerequisite(
+        client,
+        base_image: str,
+        cache: bool,
+        **kwargs,
+    ):
+        raise AssertionError(
+            f"Networking off must skip Node installation for {base_image}: "
+            f"{client!r} {cache!r} {kwargs!r}."
+        )
+
+    monkeypatch.setattr(runner, "_prepare_node_image", unexpected_prerequisite)
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(readme),
+            "--repo",
+            str(project),
+            "--per-component",
+            "--network",
+            "off",
+            "--yes",
+            "--format",
+            "json",
+        ],
+    )
+    payload = json.loads(result.stdout)
+
+    assert result.exit_code == 2
+    assert payload["component_results"][0]["verdict"] == (
+        "Node component not tested: prerequisite failed"
+    )
+    assert "Node component not tested: prerequisite failed" in payload["verdict"]
+    prerequisite = next(
+        step for step in payload["steps"] if step["is_prerequisite"]
+    )
+    assert "Node.js could not be installed because networking is off" in (
+        prerequisite["output_tail"]
+    )
 
 
 @pytest.mark.docker
@@ -2085,6 +2624,57 @@ def test_real_docker_runs_readme_steps_as_sdoctor_and_prerequisite_as_root() -> 
 
 
 @pytest.mark.docker
+def test_real_docker_node_prerequisite_uses_separate_prep_image() -> None:
+    client = None
+    docker_ready = False
+    before_images: set[str] = set()
+    after_images: set[str] = set()
+    try:
+        client = docker.from_env()
+        client.ping()
+        docker_ready = True
+        before_images = {
+            image.id
+            for image in client.images.list(
+                name=runner._NODE_PREREQUISITE_IMAGE
+            )
+        }
+        result = runner.run_commands(
+            [
+                "node --version && awk '/^CapBnd:/ {print $2}' /proc/self/status",
+            ],
+            image="python:3.12-slim",
+            step_results=[
+                runner.StepResult(
+                    runner._NODE_PREREQUISITE_COMMAND,
+                    is_prerequisite=True,
+                ),
+                runner.StepResult(
+                    "node --version && awk '/^CapBnd:/ {print $2}' /proc/self/status"
+                ),
+            ],
+        )
+    except (runner.DockerUnavailableError, docker.errors.DockerException) as exc:
+        pytest.skip(str(exc))
+    finally:
+        if client is not None:
+            if docker_ready:
+                after_images = {
+                    image.id
+                    for image in client.images.list(
+                        name=runner._NODE_PREREQUISITE_IMAGE
+                    )
+                }
+            client.close()
+
+    assert [step.status for step in result.steps] == ["PASS", "PASS"]
+    assert re.search(r"\bv?\d+\.\d+\.\d+\b", result.steps[1].output_tail)
+    assert re.search(r"(?m)^0{8,}$", result.steps[1].output_tail)
+    assert "apt-get" not in result.steps[1].output_tail
+    assert after_images == before_images
+
+
+@pytest.mark.docker
 def test_real_docker_cannot_write_to_a_host_path(tmp_path) -> None:
     host_file = tmp_path / "host-test"
     try:
@@ -2100,6 +2690,35 @@ def test_real_docker_cannot_write_to_a_host_path(tmp_path) -> None:
 
 
 @pytest.mark.docker
+def test_real_docker_copies_nested_repo_and_runs_executable_as_sdoctor(
+    tmp_path,
+) -> None:
+    repo = tmp_path / "repo"
+    nested = repo / "nested" / "deeper"
+    nested.mkdir(parents=True)
+    (nested / "sample.txt").write_text("nested\n", encoding="utf-8")
+    script = repo / "script.sh"
+    script.write_text("#!/bin/sh\necho executable-ok\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    try:
+        result = runner.run_commands(
+            ["ls -ln /work /work/nested/deeper", "./script.sh"],
+            image="python:3.12-slim",
+            repo=str(repo),
+        )
+    except runner.DockerUnavailableError as exc:
+        pytest.skip(str(exc))
+
+    assert [step.status for step in result.steps] == ["PASS", "PASS"]
+    assert "sample.txt" in result.steps[0].output_tail
+    assert "executable-ok" in result.steps[1].output_tail
+    assert "Operation not permitted" not in "\n".join(
+        step.output_tail for step in result.steps
+    )
+
+
+@pytest.mark.docker
 def test_real_docker_removes_labelled_container_after_keyboard_interrupt(
     monkeypatch,
 ) -> None:
@@ -2109,7 +2728,8 @@ def test_real_docker_removes_labelled_container_after_keyboard_interrupt(
     except docker.errors.DockerException as exc:
         pytest.skip(f"Docker is unavailable: {exc}")
 
-    def interrupt_progress(self, elapsed: float) -> None:
+    def interrupt_progress(_self, _elapsed: float) -> None:
+        _ = (_self, _elapsed)
         raise KeyboardInterrupt
 
     monkeypatch.setattr(runner._LiveProgress, "update", interrupt_progress)
@@ -2145,13 +2765,12 @@ def test_run_copies_local_repo_without_mounting_it(tmp_path, monkeypatch) -> Non
     assert result.exit_code == 0
     assert "requirements.txt" in container.archived_files
     assert "volumes" not in client.create_options
-    assert container.events[:6] == [
+    assert container.events[:5] == [
         "create",
         "start",
         "user-create",
         "mkdir",
         "copy",
-        "chmod",
     ]
     assert container.removed
 
@@ -2204,20 +2823,39 @@ def test_clean_removes_owned_containers_and_cache_volumes(
     npm_volume = FakeVolume("setup-doctor-npm-cache")
     unrelated_volume = FakeVolume("other-cache")
     client.volumes.items.extend([pip_volume, npm_volume, unrelated_volume])
+    node_image = FakeImage(
+        "node-prerequisite-image",
+        {
+            "setup-doctor": "true",
+            "setup-doctor-node-cache-key": "cached-key",
+        },
+    )
+    unrelated_image = FakeImage(
+        "unrelated-image",
+        {"setup-doctor": "true"},
+    )
+    client.images.items.extend([node_image, unrelated_image])
     monkeypatch.setattr(runner, "_create_client", lambda: client)
 
     result = CliRunner().invoke(app, ["clean"])
 
     assert result.exit_code == 0
-    assert "Removed 1 setup-doctor containers and 2 package-cache volumes." in result.stdout
+    assert (
+        "Removed 1 setup-doctor containers and 2 package-cache volumes, "
+        "and 1 Node prerequisite image."
+    ) in result.stdout
     assert leftover_container.removed
     assert pip_volume.removed
     assert npm_volume.removed
     assert not unrelated_volume.removed
+    assert client.images.removed == ["node-prerequisite-image"]
     assert client.container_list_options == {
         "all": True,
         "filters": {"label": "setup-doctor=true"},
     }
+    assert client.images.list_filters == [
+        {"filters": {"label": "setup-doctor=true"}}
+    ]
     assert client.closed
 
 
@@ -2231,6 +2869,83 @@ def test_clean_reports_docker_unavailable(monkeypatch) -> None:
 
     assert result.exit_code == 3
     assert "Docker is unavailable." in result.stderr
+
+
+def test_node_prerequisite_cache_reuses_image_for_base_and_command() -> None:
+    client = FakePrepClient()
+
+    first = runner._prepare_node_image(
+        client,
+        "python:3.12-slim",
+        cache=True,
+    )
+    second = runner._prepare_node_image(
+        client,
+        "python:3.12-slim",
+        cache=True,
+    )
+    other_base = runner._prepare_node_image(
+        client,
+        "python:3.11-slim",
+        cache=True,
+    )
+
+    assert first.image == second.image
+    assert first.cached is True
+    assert second.cached is True
+    assert other_base.image != first.image
+    assert len(client.create_options) == 2
+    assert all(container.removed for container in client.prep_containers)
+    options = client.create_options[0]
+    assert options["mem_limit"] == "1g"
+    assert options["nano_cpus"] == 1_000_000_000
+    assert options["pids_limit"] == 512
+    assert options["privileged"] is False
+    assert options["cap_drop"] == ["ALL"]
+    assert options["cap_add"] == [
+        "CHOWN",
+        "SETUID",
+        "SETGID",
+        "DAC_OVERRIDE",
+        "FOWNER",
+    ]
+    assert options["security_opt"] == ["no-new-privileges:true"]
+    assert options["network_mode"] == "bridge"
+    assert options["environment"] == {}
+    assert "volumes" not in options
+    assert client.api.exec_options == {
+        "container_id": "prep-container-2",
+        "cmd": [
+            "timeout",
+            "300s",
+            "/bin/sh",
+            "-c",
+            runner._NODE_PREREQUISITE_COMMAND,
+        ],
+        "stdout": True,
+        "stderr": True,
+        "stdin": False,
+        "tty": False,
+        "user": "0",
+        "workdir": "/",
+    }
+
+
+def test_node_prep_output_keeps_only_last_200_lines() -> None:
+    client = FakePrepClient()
+    client.api.output_chunks = [
+        (f"line {line_number}\n".encode(), b"")
+        for line_number in range(250)
+    ]
+    container = FakePrepContainer(client)
+
+    exit_code, output = runner._run_node_install(container, timeout_seconds=5)
+
+    output_lines = output.splitlines()
+    assert exit_code == 0
+    assert len(output_lines) == 200
+    assert output_lines[0] == "line 50"
+    assert output_lines[-1] == "line 249"
 
 
 def test_repo_copy_failure_shows_details_and_still_removes_container(
@@ -2251,9 +2966,13 @@ def test_repo_copy_failure_shows_details_and_still_removes_container(
         ["run", _readme(tmp_path, "echo run"), "--repo", str(repo), "--yes"],
     )
 
-    assert result.exit_code == 2
-    assert "Could not copy the repo into the container." in result.output
-    assert "Docker details: 404 Not Found: Could not find the file /work" in result.output
+    assert result.exit_code == 3
+    assert (
+        "Setup Doctor could not prepare the container: "
+        "could not copy repository into the container"
+    ) in result.output
+    assert "Verdict:" not in result.output
+    assert "[FAIL]" not in result.output
     assert container.events[:5] == [
         "create",
         "start",
@@ -2303,7 +3022,7 @@ def test_repo_copy_excludes_sensitive_and_generated_files(
     )
 
     assert result.exit_code == 0
-    assert set(container.archived_files) == {"pkg", "requirements.txt"}
+    assert set(container.archived_files) == {".", "pkg", "requirements.txt"}
     assert "skipped 10 files" in result.stdout
 
 
@@ -2336,7 +3055,12 @@ def test_repo_copy_respects_gitignore_and_size_limits(tmp_path, monkeypatch) -> 
     )
 
     assert result.exit_code == 0
-    assert set(container.archived_files) == {".gitignore", "keep.log", "visible.txt"}
+    assert set(container.archived_files) == {
+        ".",
+        ".gitignore",
+        "keep.log",
+        "visible.txt",
+    }
     assert f"Copied 3 files ({copied_bytes} bytes)" in result.stdout
     assert "skipped 6 files" in result.stdout
 
@@ -2440,7 +3164,8 @@ def test_run_shows_friendly_image_pull_failure(tmp_path, monkeypatch) -> None:
     container = FakeContainer([])
     client = FakeClient(container)
 
-    def fail_pull(image: str) -> None:
+    def fail_pull(_image: str) -> None:
+        _ = _image
         raise docker.errors.DockerException("image unavailable")
 
     client.images.pull = fail_pull

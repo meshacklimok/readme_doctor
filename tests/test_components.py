@@ -116,6 +116,7 @@ def test_per_component_runs_django_and_react_in_separate_images(
     calls: list[dict[str, object]] = []
 
     def fake_run_commands(commands: list[str], **kwargs: object) -> runner.RunResult:
+        _ = commands
         selected_steps = kwargs["step_results"]
         calls.append(
             {
@@ -194,6 +195,7 @@ def test_default_mode_keeps_one_root_container(tmp_path, monkeypatch) -> None:
     calls: list[dict[str, object]] = []
 
     def fake_run_commands(commands: list[str], **kwargs: object) -> runner.RunResult:
+        _ = commands
         calls.append({"commands": commands, **kwargs})
         selected_steps = kwargs["step_results"]
         for step in selected_steps:
@@ -223,6 +225,7 @@ def test_uncovered_component_adds_readme_suggestion(tmp_path, monkeypatch) -> No
     )
 
     def fake_run_commands(commands: list[str], **kwargs: object) -> runner.RunResult:
+        _ = commands
         selected_steps = kwargs["step_results"]
         for step in selected_steps:
             if step.status == "Not run":
