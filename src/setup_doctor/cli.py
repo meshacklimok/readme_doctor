@@ -49,6 +49,23 @@ from setup_doctor.runner import (
 )
 
 app = typer.Typer(help="Find setup commands in a Markdown README.")
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        from importlib.metadata import version
+
+        typer.echo(f"setup-doctor {version('setup-doctor')}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False, "--version", callback=_version_callback, is_eager=True, help="Show version and exit"
+    ),
+) -> None:
+    pass
 _NO_COMMANDS_MESSAGE = (
     "No setup commands found. Nothing to test. "
     "Add an Installation section with code blocks."
@@ -577,9 +594,25 @@ def _print_summary(
             typer.echo(f"- {improvement}")
 
 
+def _print_next_step(report: Optional[Path], json_mode: bool, steps: list[StepResult]) -> None:
+    """Print a one-line hint for what to do next."""
+    failed = sum(step.status in {"FAIL", "timeout"} for step in steps)
+    if failed:
+        hint = "Fix the failing step(s) above and rerun"
+    else:
+        hint = "All steps passed; add more commands to your README or commit the changes"
+    if report:
+        hint += f" (report: {report})"
+    if json_mode:
+        hint = f"[next] {hint}"
+    typer.echo(hint)
+
+
 @app.command()
 def run(
-    path: Path,
+    path: Optional[Path] = typer.Argument(
+        None, help="Path to README file (default: ./README.md)"
+    ),
     image: Optional[str] = typer.Option(None, "--image"),
     repo: Optional[str] = typer.Option(None, "--repo"),
     report: Optional[Path] = typer.Option(None, "--report"),
@@ -624,8 +657,16 @@ def run(
             "--total-timeout must be greater than zero.",
             param_hint="--total-timeout",
         )
+    # Default path to ./README.md if not provided
+    if path is None:
+        path = Path("README.md")
     if not path.is_file():
         raise typer.BadParameter(f"File does not exist: {path}", param_hint="path")
+    # Track if repo was explicitly provided (not defaulted)
+    repo_explicit = repo is not None
+    # Default repo to current directory if not provided
+    if repo is None:
+        repo = "."
     environment = _environment_variables(env, env_file)
     environment_names = list(environment)
     secrets = list(environment.values())
@@ -640,10 +681,13 @@ def run(
     )
     project_root = path.parent
     requested_image = image
-    if repo is not None and not repo.startswith(("http://", "https://")):
+    # Only override project_root with repo if repo was explicitly provided
+    if repo_explicit and not repo.startswith(("http://", "https://")):
         local_repo = Path(repo).expanduser()
         if local_repo.is_dir():
             project_root = local_repo
+    # For plan_steps/run_commands, only pass repo if explicitly provided
+    repo_for_plan = repo if repo_explicit else None
     try:
         if image is None:
             image, image_reason = choose_image(project_root)
@@ -753,7 +797,7 @@ def run(
 
     steps = plan_steps(
         commands,
-        repo=repo,
+        repo=repo_for_plan,
         run_servers=run_servers,
         allow_unsafe=allow_unsafe,
     )
@@ -920,7 +964,7 @@ def run(
                         project_root=project_root,
                         image_override=requested_image,
                         root_image=image,
-                        repo=repo,
+                        repo=repo_for_plan,
                         run_servers=run_servers,
                         allow_unsafe=allow_unsafe,
                         timeout=timeout,
@@ -942,7 +986,7 @@ def run(
                 run_result = run_commands(
                     commands,
                     image=image,
-                    repo=repo,
+                    repo=repo_for_plan,
                     report_path=report,
                     run_servers=run_servers,
                     found_outside_section=found_outside_section,
@@ -967,7 +1011,7 @@ def run(
             run_result = run_commands(
                 commands,
                 image=image,
-                repo=repo,
+                repo=repo_for_plan,
                 report_path=report,
                 run_servers=run_servers,
                 found_outside_section=found_outside_section,
@@ -1200,6 +1244,7 @@ def run(
             component_results=component_results,
             verdict_override=verdict_override,
         )
+        _print_next_step(report, json_mode, steps)
         raise typer.Exit(
             code=_exit_code(
                 steps,
@@ -1235,6 +1280,7 @@ def run(
         )
     ):
         exit_code = 2
+    _print_next_step(report, json_mode, steps)
     if exit_code:
         raise typer.Exit(code=exit_code)
 
