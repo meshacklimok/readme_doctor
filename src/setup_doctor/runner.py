@@ -43,6 +43,7 @@ _DOCKER_API_TIMEOUT_FLOOR_SECONDS = 60
 _DOCKER_API_TIMEOUT_GRACE_SECONDS = 10
 _NODE_POLL_API_TIMEOUT_SECONDS = 15
 _NODE_PROGRESS_INTERVAL_SECONDS = 5
+_NON_INTERACTIVE_PROGRESS_INTERVAL_SECONDS = 30
 _OUTPUT_IDLE_TIMEOUT_SECONDS = 60
 _READ_POLL_SECONDS = 1.0
 _DEFAULT_WORK_SIZE_MB = 2048
@@ -816,10 +817,13 @@ def _prepare_node_image(
             labels={_SETUP_DOCTOR_LABEL: "true"},
         )
         container.start()
+        node_progress = _LiveProgress("Node prerequisite")
         exit_code, output = _run_node_install(
             container,
             timeout_seconds,
+            progress_callback=node_progress.update,
         )
+        node_progress.clear()
         if exit_code != 0:
             return _NodeImagePreparation(image=None, output=output)
         container.commit(
@@ -1075,6 +1079,7 @@ class _OutputBuffer:
 def _run_node_install(
     container: docker.models.containers.Container,
     timeout_seconds: float,
+    progress_callback: Optional[Callable[[float], None]] = None,
 ) -> tuple[int, str]:
     api = container.client.api
     log_path = f"/tmp/setup-doctor-node-{uuid.uuid4().hex}.log"
@@ -1098,7 +1103,6 @@ def _run_node_install(
     output_buffer = _OutputBuffer()
     started_at = time.monotonic()
     deadline = started_at + timeout_seconds + 1
-    next_progress_at = _NODE_PROGRESS_INTERVAL_SECONDS
     output_offset = 0
 
     previous_api_timeout = getattr(
@@ -1155,12 +1159,8 @@ def _run_node_install(
                 container.kill()
                 output, _ = output_buffer.finish()
                 return 124, output
-            if elapsed >= next_progress_at:
-                typer.echo(
-                    f"Running Node prerequisite ({elapsed:.0f}s)",
-                    err=True,
-                )
-                next_progress_at += _NODE_PROGRESS_INTERVAL_SECONDS
+            if progress_callback is not None:
+                progress_callback(elapsed)
             time.sleep(min(1, max(0, deadline - time.monotonic())))
     finally:
         api.timeout = previous_api_timeout
@@ -1366,9 +1366,16 @@ class _LiveProgress:
         self.command = command
         self.enabled = sys.stderr.isatty() if enabled is None else enabled
         self.last_message = ""
+        self._next_non_interactive_at = _NON_INTERACTIVE_PROGRESS_INTERVAL_SECONDS
 
     def update(self, elapsed: float) -> None:
         if not self.enabled:
+            # Non-interactive mode: print a line every 30 seconds
+            if elapsed >= self._next_non_interactive_at:
+                typer.echo(
+                    f"Running {self.command} ({elapsed:.0f}s)", err=True
+                )
+                self._next_non_interactive_at += _NON_INTERACTIVE_PROGRESS_INTERVAL_SECONDS
             return
         self.last_message = f"Running {self.command} ({elapsed:.0f}s)"
         typer.echo(f"\r{self.last_message}", err=True, nl=False)

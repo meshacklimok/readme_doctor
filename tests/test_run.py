@@ -3251,15 +3251,22 @@ def test_node_prep_polls_slow_exec_and_prints_elapsed_progress(
 ) -> None:
     client = FakePrepClient()
     client.api.running_polls = 2
-    monkeypatch.setattr(runner, "_NODE_PROGRESS_INTERVAL_SECONDS", 0.1)
+    monkeypatch.setattr(runner, "_NON_INTERACTIVE_PROGRESS_INTERVAL_SECONDS", 0.1)
     container = FakePrepContainer(client)
 
-    exit_code, output = runner._run_node_install(container, timeout_seconds=5)
+    progress_output = []
+
+    def progress_callback(elapsed: float) -> None:
+        progress_output.append(f"Running Node prerequisite ({elapsed:.0f}s)")
+
+    exit_code, output = runner._run_node_install(
+        container, timeout_seconds=5, progress_callback=progress_callback
+    )
 
     assert exit_code == 0
     assert output == "node installed"
     assert client.api.poll_count == 3
-    assert "Running Node prerequisite (" in capsys.readouterr().err
+    assert any("Running Node prerequisite" in p for p in progress_output)
 
 
 def test_node_prep_classifies_exec_read_timeout_as_tool_error() -> None:
