@@ -34,6 +34,7 @@ from setup_doctor.runner import (
     RepositoryError,
     RunResult,
     StepResult,
+    WorkDirectoryLimitError,
     clean_docker_resources,
     _mask_secrets,
     _readme_improvements,
@@ -998,8 +999,47 @@ def run(
             err=True,
         )
         raise typer.Exit(code=3) from exc
+    except WorkDirectoryLimitError as exc:
+        error_message = _mask_secrets(str(exc), secrets)
+        # Report was already written by run_commands with correct work_size_enforcement
+        if report is not None:
+            typer.echo(f"Report written to {report}")
+        typer.echo(error_message, err=True)
+        raise typer.Exit(code=2) from exc
     except (ImagePullError, RepositoryError, DockerExecutionError) as exc:
         error_message = _mask_secrets(str(exc), secrets)
+        if report is not None:
+            try:
+                write_report(
+                    report,
+                    steps,
+                    found_outside_section,
+                    run_completed=False,
+                    image=image,
+                    environment_names=environment_names,
+                    secrets=secrets,
+                    probed_variables=[],
+                    node_version_warning=None,
+                    node_engine=node_engine,
+                    network_policy=network.value,
+                    work_size_mb=work_size_mb,
+                    work_size_enforcement="not-applied",
+                    monitor_warnings=[],
+                    components=component_payloads,
+                    component_results=component_results,
+                    component_suggestions=component_suggestions,
+                    verdict_override=verdict_override,
+                )
+                typer.echo(f"Report written to {report}")
+            except Exception as report_error:
+                import traceback
+                traceback.print_exc()
+                error_message += (
+                    " Could not write report: "
+                    f"{_mask_secrets(str(report_error), secrets)}"
+                )
+        typer.echo(error_message, err=True)
+        raise typer.Exit(code=2) from exc
     except OSError as exc:
         error_message = f"Could not write report: {_mask_secrets(str(exc), secrets)}"
     except Exception as exc:
@@ -1016,19 +1056,26 @@ def run(
                     image=image,
                     environment_names=environment_names,
                     secrets=secrets,
+                    probed_variables=[],
+                    node_version_warning=None,
                     node_engine=node_engine,
                     network_policy=network.value,
                     work_size_mb=work_size_mb,
+                    work_size_enforcement="not-applied",
+                    monitor_warnings=[],
                     components=component_payloads,
                     component_results=component_results,
                     component_suggestions=component_suggestions,
                     verdict_override=verdict_override,
                 )
+                typer.echo(f"Report written to {report}")
             except OSError as report_error:
                 error_message += (
                     " Could not write report: "
                     f"{_mask_secrets(str(report_error), secrets)}"
                 )
+        typer.echo(error_message, err=True)
+        raise typer.Exit(code=2) from exc
 
     if per_component and report is not None:
         try:
@@ -1113,6 +1160,46 @@ def run(
 
     if error_message is not None:
         typer.echo(error_message, err=True)
+        if report is not None:
+            try:
+                write_report(
+                    report,
+                    steps,
+                    found_outside_section,
+                    run_completed=False,
+                    image=image,
+                    environment_names=environment_names,
+                    secrets=secrets,
+                    probed_variables=[],
+                    node_version_warning=None,
+                    node_engine=node_engine,
+                    network_policy=network.value,
+                    work_size_mb=work_size_mb,
+                    work_size_enforcement="not-applied",
+                    monitor_warnings=[],
+                    components=component_payloads,
+                    component_results=component_results,
+                    component_suggestions=component_suggestions,
+                    verdict_override=verdict_override,
+                )
+                typer.echo(f"Report written to {report}")
+            except OSError as report_error:
+                typer.echo(
+                    f"Could not write report: {_mask_secrets(str(report_error), secrets)}",
+                    err=True,
+                )
+            else:
+                typer.echo(f"Report written to {report}")
+        _print_summary(
+            steps,
+            found_outside_section=found_outside_section,
+            run_completed=False,
+            node_version_warning=run_result.node_version_warning,
+            node_engine=node_engine,
+            component_suggestions=component_suggestions,
+            component_results=component_results,
+            verdict_override=verdict_override,
+        )
         raise typer.Exit(
             code=_exit_code(
                 steps,

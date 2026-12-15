@@ -7,6 +7,7 @@ import os
 import posixpath
 import re
 import shlex
+import signal
 import socket
 import sys
 import tarfile
@@ -60,6 +61,7 @@ _OUTPUT_PATH_PATTERN = re.compile(
     r"""(?P<quote>['"])/[^'"\r\n]*(?P=quote)|"""
     r"""(?<![\w'"])/(?:[^/\s:'"]+/)*[^/\s:'"]+"""
 )
+_ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[?0-9;]*[a-zA-Z]")
 _CACHE_VOLUMES = {
     "setup-doctor-pip-cache": "/home/sdoctor/.cache/pip",
     "setup-doctor-npm-cache": "/home/sdoctor/.npm",
@@ -149,6 +151,8 @@ class RunResult:
     completed: bool
     probed_variables: list[str] = field(default_factory=list)
     node_version_warning: Optional[str] = None
+    work_size_enforcement: str = "not-applied"
+    monitor_warnings: list[str] = field(default_factory=list)
 
 
 class NetworkPolicy(str, Enum):
@@ -622,19 +626,19 @@ def _work_directory_size_bytes(
         raise DockerToolError(
             f"Could not inspect /work size inside the container: {exc}"
         ) from exc
+    output = _output_text(result.output)
+    tokens = output.split()
+    if tokens and tokens[0].isdigit():
+        # du can exit nonzero when files vanish while it runs (for example,
+        # during pip install); the size line for /work is still usable.
+        return int(tokens[0]) * 1024
     if result.exit_code != 0:
-        details = _output_text(result.output).strip()
+        details = output.strip()
         raise DockerExecutionError(
             "Could not inspect /work size inside the container: "
             f"{details or 'du failed'}"
         )
-    try:
-        kibibytes = int(_output_text(result.output).split(maxsplit=1)[0])
-    except (IndexError, ValueError) as exc:
-        raise DockerExecutionError(
-            "Could not parse /work size reported by du."
-        ) from exc
-    return kibibytes * 1024
+    raise DockerExecutionError("Could not parse /work size reported by du.")
 
 
 def _check_work_directory_limit(
@@ -1011,6 +1015,7 @@ class _OutputBuffer:
         self.path_line_counts: dict[str, int] = {}
 
     def add(self, text: str) -> None:
+        text = _ANSI_ESCAPE_PATTERN.sub("", text)
         self.diagnostic_output = (self.diagnostic_output + text)[-4096:]
         for character in text:
             if character == "\r":
@@ -1726,6 +1731,7 @@ def write_report(
     network_policy: str = "on",
     work_size_mb: int = _DEFAULT_WORK_SIZE_MB,
     work_size_enforcement: str = "not-applied",
+    monitor_warnings: Optional[list[str]] = None,
     components: Optional[list[dict[str, object]]] = None,
     component_results: Optional[list[dict[str, object]]] = None,
     component_suggestions: Optional[list[str]] = None,
@@ -1743,6 +1749,11 @@ def write_report(
         f"- setup-doctor version: {version('setup-doctor')}",
         "",
     ]
+    if monitor_warnings:
+        report_lines.extend(["", "- Work size monitor warnings:"])
+        for warning in monitor_warnings:
+            report_lines.append(f"  - {warning}")
+        report_lines.append("")
     if node_version_warning is not None:
         report_lines.extend([f"- Runtime warning: {node_version_warning}", ""])
     if environment_names:
@@ -1951,6 +1962,7 @@ def run_commands(
     root_shell: Optional[_PersistentShell] = None
     prepared_node_image: Optional[str] = None
     work_size_enforcement = "not-applied"
+    monitor_warnings: list[str] = []
     preparation_failed = False
     node_prerequisite_failed = False
     node_prerequisite = next(
@@ -1986,13 +1998,32 @@ def run_commands(
                 network_policy=active_network_policy.value,
                 work_size_mb=work_size_mb,
                 work_size_enforcement=work_size_enforcement,
+                monitor_warnings=monitor_warnings,
                 components=components,
                 component_results=component_results,
                 component_suggestions=component_suggestions,
             )
-        return RunResult(steps=steps, completed=True)
+        import sys
+        print(f"DEBUG run_commands: returning RunResult (all steps done)", file=sys.stderr)
+        sys.stderr.flush()
+        return RunResult(
+            steps=steps,
+            completed=True,
+            work_size_enforcement=work_size_enforcement,
+            monitor_warnings=monitor_warnings,
+        )
 
     run_completed = False
+    previous_signal_handlers = (
+        signal.getsignal(signal.SIGINT),
+        signal.getsignal(signal.SIGTERM),
+    )
+
+    def _interrupt(_signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt("setup-doctor run interrupted")
+
+    signal.signal(signal.SIGINT, _interrupt)
+    signal.signal(signal.SIGTERM, _interrupt)
     try:
         repo_archive: Optional[bytes] = None
         skipped_file_count = 0
@@ -2160,7 +2191,7 @@ def run_commands(
                     raise
                 container_options.pop("storage_opt")
                 work_size_enforcement = "live /work monitor (storage quota unavailable)"
-                typer.echo(
+                monitor_warnings.append(
                     "Docker storage-driver quotas are unavailable; "
                     f"/work will be monitored against {work_size_mb} MiB."
                 )
@@ -2216,6 +2247,10 @@ def run_commands(
                 "could not initialize the container"
             ) from exc
 
+        import sys
+        print(f"DEBUG: container preparation done, container={container.id}", file=sys.stderr)
+        sys.stderr.flush()
+
         try:
             shell = _PersistentShell(container, user=_SETUP_USER)
         except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
@@ -2235,7 +2270,13 @@ def run_commands(
             node_engine,
             installed_node_version,
         )
+        import sys
+        print(f"DEBUG: entering step loop, steps={len(steps)}", file=sys.stderr)
+        sys.stderr.flush()
         for index, step in enumerate(steps):
+            import sys
+            print(f"DEBUG step loop: index={index}, step={step.command}, status={step.status}", file=sys.stderr)
+            sys.stderr.flush()
             if step.status != "Not run":
                 continue
             if node_prerequisite_failed and (
@@ -2373,6 +2414,14 @@ def run_commands(
                     DockerToolError,
                 ) as exc:
                     tool_error = exc
+                    # Set step status for tool error before breaking
+                    step.status = "tool error"
+                    step.elapsed = time.monotonic() - started_at
+                    step.diagnosis = _report_tool_error(
+                        step.command,
+                        str(tool_error),
+                        secrets,
+                    )
                     break
                 finally:
                     progress.clear()
@@ -2625,7 +2674,32 @@ def run_commands(
     except ContainerPreparationError:
         preparation_failed = True
         raise
+    except WorkDirectoryLimitError as exc:
+        # Write report with correct work_size_enforcement before re-raising
+        if report_path is not None:
+            write_report(
+                report_path,
+                steps,
+                found_outside_section,
+                run_completed=False,
+                image=image,
+                environment_names=environment_names,
+                secrets=secrets,
+                probed_variables=probed_variables,
+                node_version_warning=node_version_warning,
+                node_engine=node_engine,
+                network_policy=active_network_policy.value,
+                work_size_mb=work_size_mb,
+                work_size_enforcement=work_size_enforcement,
+                monitor_warnings=monitor_warnings,
+                components=components,
+                component_results=component_results,
+                component_suggestions=component_suggestions,
+            )
+        raise
     finally:
+        signal.signal(signal.SIGINT, previous_signal_handlers[0])
+        signal.signal(signal.SIGTERM, previous_signal_handlers[1])
         if shell is not None:
             try:
                 shell.close()
@@ -2679,6 +2753,7 @@ def run_commands(
                 network_policy=active_network_policy.value,
                 work_size_mb=work_size_mb,
                 work_size_enforcement=work_size_enforcement,
+                monitor_warnings=monitor_warnings,
                 components=components,
                 component_results=component_results,
                 component_suggestions=component_suggestions,
@@ -2696,4 +2771,6 @@ def run_commands(
         completed=run_completed,
         probed_variables=probed_variables,
         node_version_warning=node_version_warning,
+        work_size_enforcement=work_size_enforcement,
+        monitor_warnings=monitor_warnings,
     )

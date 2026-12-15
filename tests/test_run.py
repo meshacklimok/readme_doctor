@@ -693,10 +693,133 @@ def test_work_size_monitor_stops_run_when_storage_quota_is_unavailable(
     assert client.closed
 
 
+def _du_response(container: FakeContainer, exit_code: int, output: bytes):
+    original_exec_run = container.exec_run
+    def _du(command: list[str], workdir: str, user: Optional[str] = None):
+        if command == ["du", "-sk", "/work"]:
+            return SimpleNamespace(exit_code=exit_code, output=output)
+        return original_exec_run(command, workdir, user)
+
+    return _du
+
+
+def test_du_cannot_inspect_work_ends_run_with_error_and_removes_container(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer([_result(0, b"ok\n")])
+    container.exec_run = _du_response(container, 1, b"")  # type: ignore[assignment]
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "du-fail.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo hi"),
+            "--yes",
+            "--report",
+            str(report_path),
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "Could not inspect /work size inside the container" in result.output
+    assert container.removed
+    assert client.closed
+    report = report_path.read_text(encoding="utf-8")
+    assert "## Step 1: Not run" in report
+    assert "Setup incomplete" in report
+
+
+def test_du_exit_one_with_size_line_is_treated_as_success(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer([_result(0, b"ok\n")])
+    container.exec_run = _du_response(container, 1, b"1234\t/work\n")  # type: ignore[assignment]
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "du-ok.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo hi"),
+            "--yes",
+            "--report",
+            str(report_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "[PASS]" in result.output
+    assert container.removed
+    report = report_path.read_text(encoding="utf-8")
+    assert "Work size monitor warnings" not in report
+
+
+def test_du_unparseable_output_ends_run_with_error(tmp_path, monkeypatch) -> None:
+    container = FakeContainer([_result(0, b"ok\n")])
+    container.exec_run = _du_response(container, 0, b"n/a\n")  # type: ignore[assignment]
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo hi"),
+            "--yes",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "Could not parse /work size reported by du" in result.output
+    assert container.removed
+    assert client.closed
+
+
+def test_work_size_monitor_raising_ends_run_with_report(
+    tmp_path, monkeypatch
+) -> None:
+    container = FakeContainer([_result(0, b"ok\n")])
+    original_exec_run = container.exec_run
+
+    def _du_raises(
+        command: list[str], workdir: str, user: Optional[str] = None
+    ) -> SimpleNamespace:
+        if command == ["du", "-sk", "/work"]:
+            raise docker.errors.DockerException("daemon gone")
+        return original_exec_run(command, workdir, user)
+
+    container.exec_run = _du_raises  # type: ignore[assignment]
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    report_path = tmp_path / "monitor.md"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run",
+            _readme(tmp_path, "echo hi"),
+            "--yes",
+            "--report",
+            str(report_path),
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "daemon gone" in result.output
+    report = report_path.read_text(encoding="utf-8")
+    assert "## Step 1: tool error" in report
+    assert container.removed
+    assert client.closed
+
+
 def test_json_output_has_machine_readable_result_shape(tmp_path, monkeypatch) -> None:
     container = FakeContainer([_result(0, b"hello\n")])
     client = FakeClient(container)
-    monkeypatch.setattr(runner, "_create_client", lambda: client)
 
     result = CliRunner().invoke(
         app,
