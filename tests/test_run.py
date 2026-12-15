@@ -1160,6 +1160,112 @@ def test_empty_commands_print_message_and_exit_nonzero(
         )
 
 
+def test_readme_with_no_install_section_falls_back_to_usage_section(
+    tmp_path, monkeypatch
+) -> None:
+    """Test that README with Usage/Development section but no Install section works."""
+    project = tmp_path / "project"
+    project.mkdir()
+    readme = project / "README.md"
+    readme.write_text(
+        "# My Project\n\n"
+        "## Usage\n\n"
+        "```sh\n"
+        "pip install -r requirements.txt\n"
+        "python -m myapp\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    (project / "requirements.txt").write_text("requests\n", encoding="utf-8")
+    container = FakeContainer([_result(0), _result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(app, ["run", str(readme), "--repo", str(project), "--yes"])
+
+    # Exit code 2 because fallback sections are treated as "outside install section"
+    # but commands still run and pass
+    assert result.exit_code == 2
+    assert "[PASS] pip install -r requirements.txt" in result.stdout
+    assert "[PASS] python -m myapp" in result.stdout
+    assert "Note: Shell commands were found outside an install section." in result.stdout
+
+
+def test_readme_with_development_section_falls_back(
+    tmp_path, monkeypatch
+) -> None:
+    """Test that README with Development section but no Install section works."""
+    project = tmp_path / "project"
+    project.mkdir()
+    readme = project / "README.md"
+    readme.write_text(
+        "# My Project\n\n"
+        "## Development\n\n"
+        "```sh\n"
+        "pip install -e .\n"
+        "pytest\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    (project / "pyproject.toml").write_text(
+        "[project]\nname = 'myproj'\nversion = '0.1'\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer([_result(0), _result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(app, ["run", str(readme), "--repo", str(project), "--yes"])
+
+    # Exit code 2 because fallback sections are treated as "outside install section"
+    assert result.exit_code == 2
+    assert "[PASS] pip install -e ." in result.stdout
+    assert "[PASS] pytest" in result.stdout
+    assert "Note: Shell commands were found outside an install section." in result.stdout
+
+
+def test_django_like_project_many_files_dependencies_in_requirements_dev(
+    tmp_path, monkeypatch
+) -> None:
+    """Test Django-like project with many files and deps only in requirements-dev.txt."""
+    project = tmp_path / "django-project"
+    project.mkdir()
+    (project / "manage.py").write_text("", encoding="utf-8")
+    (project / "myproject").mkdir()
+    (project / "myproject" / "settings.py").write_text("", encoding="utf-8")
+    (project / "myproject" / "urls.py").write_text("", encoding="utf-8")
+    (project / "apps").mkdir()
+    (project / "apps" / "core").mkdir()
+    (project / "apps" / "core" / "models.py").write_text("", encoding="utf-8")
+    (project / "apps" / "core" / "views.py").write_text("", encoding="utf-8")
+    (project / "requirements.txt").write_text("django>=4\n", encoding="utf-8")
+    (project / "requirements-dev.txt").write_text(
+        "djangorestframework>=3\npytest-django\nfactory-boy\n",
+        encoding="utf-8",
+    )
+    readme = project / "README.md"
+    readme.write_text(
+        "# Install\n\n"
+        "```sh\n"
+        "pip install -r requirements-dev.txt\n"
+        "python manage.py check\n"
+        "pytest\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer([_result(0), _result(0), _result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(app, ["run", str(readme), "--repo", str(project), "--yes"])
+
+    assert result.exit_code == 0
+    assert "[PASS] pip install -r requirements-dev.txt" in result.stdout
+    assert "[PASS] python manage.py check" in result.stdout
+    assert "[PASS] pytest" in result.stdout
+    assert "Verdict: README steps passed" in result.stdout
+
+
 def test_run_stops_at_first_failing_command_and_limits_output(tmp_path, monkeypatch) -> None:
     output = "\n".join(f"output line {number}" for number in range(25)).encode()
     container = FakeContainer([_result(2, output), _result(0)])
