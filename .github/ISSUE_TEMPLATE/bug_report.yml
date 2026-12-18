@@ -1,0 +1,69 @@
+name: Bug report
+description: Report a problem with setup-doctor
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please do not include real secrets, credentials, or private repository contents. Remove secrets from any JSON or Markdown report before pasting.
+  - type: input
+    id: version
+    attributes:
+      label: setup-doctor version
+      description: Output of `setup-doctor --version` or the version you are running.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Docker version, Python version, and how you ran setup-doctor.
+      placeholder: Ubuntu 24.04, Docker 27, Python 3.12, `setup-doctor run README.md --yes`
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands and sanitized README contents. Remove secrets and private names.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the full command output or a relevant excerpt.
+    validations:
+      required: true
+  - type: textarea
+    id: json-report
+    attributes:
+      label: JSON report with secrets removed
+      description: Paste the `--format json` output or `--output` file contents with all secret values, tokens, and private credentials removed. Redact host paths if needed.
+      placeholder: |
+        {
+          "verdict": "...",
+          "steps": []
+        }
+    validations:
+      required: true
+  - type: checkboxes
+    id: safeguards
+    attributes:
+      label: Checklist
+      options:
+        - label: I removed secrets, tokens, and private credentials from this report and any attachments.
+          required: true
+        - label: I can reproduce this with a sanitized README or public example.
+          required: false

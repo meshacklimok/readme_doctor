@@ -1,0 +1,53 @@
+name: New diagnosis rule
+description: Propose a new rule-based diagnosis for setup-doctor
+title: "[Rule]: "
+labels: ["enhancement", "diagnosis"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Rules should be specific and matched against real command output. Suggested fixes are displayed for users but are never executed automatically.
+  - type: input
+    id: title
+    attributes:
+      label: Diagnosis title
+      placeholder: No module named X maps to a distribution name
+    validations:
+      required: true
+  - type: textarea
+    id: match
+    attributes:
+      label: Matching rule
+      description: Describe the regex or exit codes and when the rule applies. Include the pattern if possible.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Real output example
+      description: Paste sanitized command output that should match. Remove secrets.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnosis
+    attributes:
+      label: Expected diagnosis
+      description: Title, explanation, confidence, and suggested fix (informational only).
+    validations:
+      required: true
+  - type: textarea
+    id: tests
+    attributes:
+      label: Tests and coverage
+      description: Add a realistic case to tests/test_diagnose.py. Note any false-positive risks.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: The rule is specific and unlikely to match unrelated failures.
+          required: true
+        - label: The suggested fix is informational and will not be executed automatically.
+          required: true
