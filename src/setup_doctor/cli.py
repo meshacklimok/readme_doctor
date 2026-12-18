@@ -59,13 +59,6 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-@app.callback()
-def main(
-    version: bool = typer.Option(
-        False, "--version", callback=_version_callback, is_eager=True, help="Show version and exit"
-    ),
-) -> None:
-    pass
 _NO_COMMANDS_MESSAGE = (
     "No setup commands found. Nothing to test. "
     "Add an Installation section with code blocks."
@@ -529,7 +522,11 @@ def _write_json(payload: dict[str, object], output: Optional[Path]) -> None:
 
 
 @app.callback()
-def main() -> None:
+def main(
+    version: bool = typer.Option(
+        False, "--version", callback=_version_callback, is_eager=True, help="Show version and exit"
+    ),
+) -> None:
     """Find setup commands in a Markdown README."""
 
 
@@ -939,7 +936,7 @@ def run(
                             project_root=project_root,
                             image_override=requested_image,
                             root_image=image,
-                            repo=repo,
+                            repo=repo_for_plan,
                             run_servers=run_servers,
                             allow_unsafe=allow_unsafe,
                             timeout=timeout,

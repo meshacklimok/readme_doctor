@@ -593,6 +593,31 @@ def test_network_off_verdict_is_preserved_in_per_component_mode(
     assert payload["what_to_fix_in_readme"] == []
 
 
+def test_per_component_default_repo_does_not_archive_parent(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (tmp_path / "root-marker.txt").write_text("root\n", encoding="utf-8")
+    (project / "requirements.txt").write_text("requests\n", encoding="utf-8")
+    readme = project / "README.md"
+    readme.write_text(
+        "# Install\n\n```sh\npip install -r requirements.txt\n```\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer([_result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app,
+        ["run", str(readme), "--per-component", "--format", "json", "--yes"],
+    )
+
+    assert result.exit_code == 0
+    assert "root-marker.txt" not in container.archived_files
+
+
 def test_network_failure_with_network_enabled_is_an_environment_problem(
     tmp_path, monkeypatch
 ) -> None:
@@ -1058,6 +1083,54 @@ def test_json_docker_unavailable_returns_exit_code_three(tmp_path, monkeypatch) 
     assert "Docker is unavailable" in result.stderr
     assert payload["steps"][0]["status"] == "Not run"
     assert payload["verdict"] == "Setup incomplete: environment or prerequisite problem"
+
+
+def test_run_defaults_to_readme_in_current_directory(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "README.md").write_text(
+        "# Install\n\n```sh\necho hello\n```\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer([_result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(app, ["run", "--yes"])
+
+    assert result.exit_code == 0
+    assert "[PASS] echo hello" in result.stdout
+    assert len(container.commands) == 1
+
+
+def test_version_flag_prints_version() -> None:
+    result = CliRunner().invoke(app, ["--version"])
+
+    assert result.exit_code == 0
+    assert result.stdout.startswith("setup-doctor ")
+
+
+@pytest.mark.parametrize(
+    ("results", "expected_hint"),
+    [
+        (
+            [_result(0)],
+            "All steps passed; add more commands to your README or commit the changes",
+        ),
+        ([_result(1, b"boom")], "Fix the failing step(s) above and rerun"),
+    ],
+)
+def test_run_prints_next_step_hint(
+    tmp_path, monkeypatch, results: list[SimpleNamespace], expected_hint: str
+) -> None:
+    container = FakeContainer(results)
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+
+    result = CliRunner().invoke(
+        app, ["run", _readme(tmp_path, "echo hello"), "--yes"]
+    )
+
+    assert expected_hint in result.stdout
 
 
 def test_run_writes_markdown_report_with_statuses_and_failure_details(
