@@ -1691,6 +1691,29 @@ def test_live_progress_updates_only_when_enabled(monkeypatch) -> None:
     assert messages[1][0].startswith("\r")
 
 
+def test_live_progress_non_interactive_prints_one_line_every_30_seconds(
+    monkeypatch,
+) -> None:
+    messages: list[tuple[str, bool, bool]] = []
+
+    def record_echo(message: str, err: bool, nl: bool = True) -> None:
+        messages.append((message, err, nl))
+
+    monkeypatch.setattr(runner.typer, "echo", record_echo)
+    progress = runner._LiveProgress("long step", enabled=False)
+
+    for elapsed in (0, 29, 30, 45, 59, 60, 61, 90):
+        progress.update(elapsed)
+
+    assert messages == [
+        ("Running long step (30s)", True, True),
+        ("Running long step (60s)", True, True),
+        ("Running long step (90s)", True, True),
+    ]
+    progress.clear()
+    assert len(messages) == 3
+
+
 def test_run_prints_no_known_fix_and_output_tail(tmp_path, monkeypatch) -> None:
     container = FakeContainer([_result(9, b"unexpected config parser error")])
     client = FakeClient(container)

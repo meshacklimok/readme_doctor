@@ -42,7 +42,6 @@ _NODE_PREREQUISITE_TIMEOUT_SECONDS = 900
 _DOCKER_API_TIMEOUT_FLOOR_SECONDS = 60
 _DOCKER_API_TIMEOUT_GRACE_SECONDS = 10
 _NODE_POLL_API_TIMEOUT_SECONDS = 15
-_NODE_PROGRESS_INTERVAL_SECONDS = 5
 _NON_INTERACTIVE_PROGRESS_INTERVAL_SECONDS = 30
 _OUTPUT_IDLE_TIMEOUT_SECONDS = 60
 _READ_POLL_SECONDS = 1.0
@@ -818,12 +817,14 @@ def _prepare_node_image(
         )
         container.start()
         node_progress = _LiveProgress("Node prerequisite")
-        exit_code, output = _run_node_install(
-            container,
-            timeout_seconds,
-            progress_callback=node_progress.update,
-        )
-        node_progress.clear()
+        try:
+            exit_code, output = _run_node_install(
+                container,
+                timeout_seconds,
+                progress_callback=node_progress.update,
+            )
+        finally:
+            node_progress.clear()
         if exit_code != 0:
             return _NodeImagePreparation(image=None, output=output)
         container.commit(
@@ -2016,9 +2017,6 @@ def run_commands(
                 component_results=component_results,
                 component_suggestions=component_suggestions,
             )
-        import sys
-        print(f"DEBUG run_commands: returning RunResult (all steps done)", file=sys.stderr)
-        sys.stderr.flush()
         return RunResult(
             steps=steps,
             completed=True,
@@ -2260,10 +2258,6 @@ def run_commands(
                 "could not initialize the container"
             ) from exc
 
-        import sys
-        print(f"DEBUG: container preparation done, container={container.id}", file=sys.stderr)
-        sys.stderr.flush()
-
         try:
             shell = _PersistentShell(container, user=_SETUP_USER)
         except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
@@ -2283,13 +2277,7 @@ def run_commands(
             node_engine,
             installed_node_version,
         )
-        import sys
-        print(f"DEBUG: entering step loop, steps={len(steps)}", file=sys.stderr)
-        sys.stderr.flush()
         for index, step in enumerate(steps):
-            import sys
-            print(f"DEBUG step loop: index={index}, step={step.command}, status={step.status}", file=sys.stderr)
-            sys.stderr.flush()
             if step.status != "Not run":
                 continue
             if node_prerequisite_failed and (
