@@ -799,7 +799,7 @@ def _prepare_node_image(
             client.images.remove(tag, force=True)
 
     container: Optional[docker.models.containers.Container] = None
-    image_created = False
+    image_created = not cache
     output = ""
     try:
         container = client.containers.create(
@@ -834,13 +834,19 @@ def _prepare_node_image(
                 f"LABEL setup-doctor-node-cache-key={cache_key}",
             ],
         )
-        image_created = True
+        if cache:
+            image_created = True
         return _NodeImagePreparation(image=tag, cached=cache)
     except (
         docker.errors.DockerException,
         requests.exceptions.RequestException,
         DockerExecutionError,
     ) as exc:
+        if image_created and not cache:
+            try:
+                client.images.remove(tag, force=True)
+            except docker.errors.DockerException:
+                pass
         output = str(exc)
         return _NodeImagePreparation(image=None, output=output, tool_error=True)
     except BaseException:

@@ -3394,6 +3394,30 @@ def test_node_prep_classifies_exec_read_timeout_as_tool_error() -> None:
     assert client.prep_containers[0].removed
 
 
+def test_node_prep_removes_temporary_image_if_commit_is_interrupted(
+    monkeypatch,
+) -> None:
+    client = FakePrepClient()
+    original_commit = FakePrepContainer.commit
+
+    def commit_then_interrupt(self, *args: object, **kwargs: object) -> FakeImage:
+        original_commit(self, *args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(FakePrepContainer, "commit", commit_then_interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner._prepare_node_image(
+            client,
+            "python:3.12-slim",
+            cache=False,
+            timeout_seconds=5,
+        )
+
+    assert client.prep_containers[0].removed
+    assert client.images.items == []
+
+
 def test_repo_copy_failure_shows_details_and_still_removes_container(
     tmp_path, monkeypatch
 ) -> None:
