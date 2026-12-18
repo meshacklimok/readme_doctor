@@ -1,97 +1,84 @@
 # setup-doctor
 
-setup-doctor finds setup commands in a README and checks them in a disposable Docker container.
+Does your README work on a fresh clone?
 
-## Why
+setup-doctor extracts setup commands from a README and checks them in a disposable Linux container, so stale or broken installation instructions fail before contributors hit them.
 
-Installation instructions can go stale without anyone noticing. setup-doctor
-extracts shell commands from common setup sections, runs them in order in one
-container by default, and reports failures with rule-based diagnoses and
-confidence labels. It does
-not use AI or send commands to a remote analysis service.
-It prefers `Install`/`Installation`, `Setup`, `Getting Started`, and
-`Quickstart` sections.
-Only when those contain no commands does it fall back to `Usage`, `Development`,
-or `Running` sections; fallback commands are labeled in the run plan.
+## How it differs
 
-Docker must be installed and running. Commands run inside the container, not on
-the host. Use `--repo .` when the README's commands need files from the
-repository.
+- Deterministic and rule-based: no API key, no AI calls, same result every run.
+- Hardened container: no host mounts or host environment, dropped capabilities, resource limits, and cleanup after the run.
+- CI-friendly: exits nonzero on a README failure and writes Markdown/JSON reports.
+
+Limits: it can't invent workarounds, run GUI steps, use real secrets, test cloud services or hardware, or support non-Linux containers. Docker is not a perfect sandbox; see the [Threat model](#threat-model).
 
 ## 30-second quickstart
 
-Install from the GitHub source with pipx:
+Docker must be installed and running.
 
 ```sh
-pipx install git+https://github.com/meshacklimok/readme_doctor.git
+pipx install setup-doctor
+uvx --from setup-doctor setup-doctor --version
+cd /path/to/project
+setup-doctor run
 ```
 
-From the project you want to check:
-
-```sh
-setup-doctor extract README.md
-setup-doctor run README.md --repo . --yes
-```
-
-Without `--image`, setup-doctor checks `.python-version`, `runtime.txt`,
-`pyproject.toml`, `Pipfile`, and a root Node `package.json` when the project has
-no Python files. It detects manifest-bearing components up to three directory
-levels deep, ignoring generated and dependency directories. It prints their
-type and path in the plan and attributes matching README steps. Use `--image` to
-override the selected image.
-
-To install a local checkout for development, run `pipx install .` from the
-repository root. The CLI is also available with `pip install .`.
+`setup-doctor run` reads `README.md` by default and checks the commands in a disposable container. Add `--repo .` when the commands need files from the repository. See [Reports and JSON](#reports-and-json) and [safety and options](#safety-and-options).
 
 ## Example failure
 
-For a README command that tries to install an unavailable package, a run may
-report:
+A real run with a generic package name (abridged):
 
 ```text
-[FAIL] pip install package-that-does-not-exist (0.42s)
+Using Docker image python:3.12-slim (no supported runtime version was found; using the default image.)
+Commands to run (per-command timeout: 30s; total timeout: none; network policy: on):
+1. pip install definitely-not-a-real-package-xyz
+[FAIL] pip install definitely-not-a-real-package-xyz (10.04s)
 Exit code: 1
 Cause (likely): No compatible package version was found
 Why: pip could not find a release matching the requested package and environment.
 Try: Check the package name and version, and confirm the Python version is supported.
+Summary: 0 passed, 1 failed, 0 environment, 0 skipped.
+Verdict: README breaks at step 1
+What to fix in your README:
+- Check that the README names a package version supported by this Python version.
+Fix the failing step(s) above and rerun
 ```
 
-Confidence labels distinguish direct evidence (`confirmed`), a matching pattern
-with plausible alternatives (`likely`), and an indirect explanation
-(`hypothesis`). Suggested fixes are informational and are never run
-automatically.
+Confidence labels distinguish direct evidence (`confirmed`), plausible patterns (`likely`), and indirect explanations (`hypothesis`). Suggested fixes are informational and never run automatically.
 
-## Reports and CI
+## Supported platforms
 
-Write a Markdown report with step status, duration, output tails, the selected
-image, date, and setup-doctor version:
+- Linux with Docker.
+- macOS with Docker.
+- Windows via WSL with Docker.
 
-```sh
-setup-doctor run README.md --repo . --yes --report setup-report.md
-```
+Native Windows is not supported; use WSL. Not tested: GUI steps, real secrets, cloud services, hardware, and non-Linux containers.
 
-For machine-readable output, print JSON to stdout or write it to a file:
+## Safety summary
 
-```sh
-setup-doctor run README.md --repo . --yes --format json
-setup-doctor run README.md --repo . --yes --format json --output result.json
-```
+README commands run in a disposable Linux container with no host mounts or host environment, dropped capabilities, resource limits, and cleanup. Docker is not a perfect sandbox. See the [Threat model](#threat-model) for limits and untrusted-repository guidance.
 
-Use the composite GitHub Action in a workflow:
+## GitHub Action
+
+Pinned to a release tag:
 
 ```yaml
-steps:
-  - uses: actions/checkout@v4
-  - uses: meshacklimok/readme_doctor@v1
-    with:
-      readme: README.md
-      # Optional: run detected components in separate containers.
-      per-component: false
+- uses: actions/checkout@v4
+- uses: meshacklimok/readme_doctor@v0.1.0
+  with:
+    readme: README.md
+    per-component: false
 ```
 
-The action installs setup-doctor, runs the README checks, uploads the Markdown
-and JSON reports as an artifact, and fails the job if setup does not pass. See
-the [example workflow](docs/setup-doctor.yml).
+The action runs the check, uploads the Markdown/JSON reports, and fails the job when setup does not pass. See `docs/action.md` for inputs, outputs, and exit codes.
+
+<!-- DEMO GIF PLACEHOLDER: add an optimized GIF (for example docs/demo.gif) showing a passing run. -->
+**Demo:** *[add a short GIF here]*
+
+## Reports and JSON
+
+`--report FILE` writes a Markdown report. `--format json` writes machine-readable output to stdout or `--output FILE`; the GitHub Action uploads both. The [example workflow](docs/setup-doctor.yml) shows the action in a workflow.
 
 ## Batch testing
 
@@ -338,25 +325,6 @@ were not tested; they do not produce README package/version suggestions. With
 networking on, the likely cause is reported as a container connectivity issue,
 with a prompt to check the host connection and Docker DNS. A package-version
 diagnosis is used when the output has no network errors.
-
-## Threat model
-
-setup-doctor limits accidental or ordinary setup-command effects on the host by
-running commands in disposable Docker containers without host bind mounts or
-host environment variables. It applies CPU, memory, process, capability, and
-workspace-size limits; copies only repository files that pass its exclusions;
-and removes the container after the run. Setup commands cannot write directly
-to host paths. Outside the container, setup-doctor writes requested report/JSON
-files and optional named package-cache volumes; batch mode and remote `--repo`
-checks also create temporary clones, which are removed after the check.
-
-Docker is not a perfect sandbox. A container escape or kernel vulnerability
-could affect the host, and `--network on` permits commands to access the
-network. Image pulls also use the Docker daemon's network. For repositories you
-do not trust, use `--network off` to disable container networking, or run
-setup-doctor in a disposable virtual machine or isolated CI runner. Network-off
-mode can make dependency installation fail; these failures are reported as
-setup-step failures.
 
 ## Exit codes
 
