@@ -859,13 +859,22 @@ def run(
         elif step.status.startswith("SKIPPED"):
             reason = step.status[len("SKIPPED (") : -1]
             skip_note = f" [will be skipped: {reason}]"
+        if step.is_prerequisite:
+            label = "[setup-doctor prerequisite] "
+        else:
+            label = (
+                f"[component: {step.component} ({step.component_type})] "
+                if step.component is not None
+                else ""
+            )
+        fallback_note = (
+            f" [from a {fallback_section} section]"
+            if fallback_section is not None and not step.is_prerequisite
+            else ""
+        )
         typer.echo(
-            f"{index}. "
-            f"{'[setup-doctor prerequisite] ' if step.is_prerequisite else ''}"
-            f"{f'[component: {step.component} ({step.component_type})] ' if step.component is not None else ''}"
-            f"{_mask_secrets(command, secrets)}"
-            f"{f' [from a {fallback_section} section]' if fallback_section is not None else ''}"
-            f"{_mask_secrets(skip_note, secrets)}",
+            f"{index}. {label}{_mask_secrets(command, secrets)}"
+            f"{fallback_note}{_mask_secrets(skip_note, secrets)}",
             err=json_mode,
         )
 

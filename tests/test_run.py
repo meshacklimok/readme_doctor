@@ -2159,6 +2159,54 @@ def test_mixed_python_node_project_lists_and_runs_node_prerequisite(
     assert "Verdict: README steps passed" in result.stdout
 
 
+def test_node_prerequisite_plan_is_not_labeled_as_fallback_section(
+    tmp_path, monkeypatch
+) -> None:
+    project = tmp_path / "mixed"
+    project.mkdir()
+    (project / "manage.py").write_text("", encoding="utf-8")
+    (project / "frontend").mkdir()
+    (project / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+    readme = project / "README.md"
+    readme.write_text(
+        "## Usage\n\n```sh\ncd frontend\nnpm install\n```\n",
+        encoding="utf-8",
+    )
+    container = FakeContainer([_result(0), _result(0), _result(0)])
+    client = FakeClient(container)
+    monkeypatch.setattr(runner, "_create_client", lambda: client)
+    monkeypatch.setattr(
+        runner,
+        "_prepare_node_image",
+        lambda client, base_image, cache, **kwargs: (
+            runner._NodeImagePreparation(
+                image="setup-doctor/node-prerequisite:test"
+            )
+            if client is not None
+            and base_image == "python:3.12-slim"
+            and not cache
+            and kwargs == {"timeout_seconds": 900}
+            else runner._NodeImagePreparation(image=None, output="unexpected input")
+        ),
+    )
+
+    result = CliRunner().invoke(
+        app,
+        ["run", str(readme), "--repo", str(project), "--yes"],
+    )
+
+    assert "Commands to run" in result.stdout
+    prerequisite_line = next(
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith("1. [setup-doctor prerequisite]")
+    )
+    assert "apt-get update && apt-get install" in prerequisite_line
+    assert "from a" not in prerequisite_line
+    assert "component:" not in prerequisite_line
+    assert any("[from a usage section]" in line for line in result.stdout.splitlines())
+
+
 def test_readme_failure_precedes_node_prerequisite_note_everywhere(
     tmp_path, monkeypatch
 ) -> None:
