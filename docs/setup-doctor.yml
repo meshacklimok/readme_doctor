@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       # For local CLI runs, --probe-env discovers missing variable names and
       # --no-prereqs skips the optional Node.js install for mixed projects.
-      - uses: meshacklimok/readme_doctor@v1
+      - uses: meshacklimok/readme_doctor@v0.1.0
         with:
           readme: README.md
           # For monorepos, uncomment to isolate each component.

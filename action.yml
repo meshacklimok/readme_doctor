@@ -9,6 +9,20 @@ inputs:
     description: Run detected monorepo components in separate containers.
     required: false
     default: "false"
+  artifact-name:
+    description: Name of the uploaded report artifact.
+    required: false
+    default: setup-doctor-report
+outputs:
+  report-path:
+    description: Path to the Markdown report.
+    value: ${{ steps.check.outputs.report-path }}
+  results-path:
+    description: Path to the JSON results file.
+    value: ${{ steps.check.outputs.results-path }}
+  verdict:
+    description: The setup-doctor verdict from the JSON results.
+    value: ${{ steps.check.outputs.verdict }}
 runs:
   using: composite
   steps:
@@ -17,13 +31,15 @@ runs:
         python-version: "3.12"
     - name: Install setup-doctor
       shell: bash
-      run: python -m pip install "$GITHUB_ACTION_PATH"
+      run: python -m pip install "${{ github.action_path }}"
     - name: Check README setup
+      id: check
       shell: bash
       env:
         README_PATH: ${{ inputs.readme }}
         PER_COMPONENT: ${{ inputs.per-component }}
       run: |
+        set +e
         args=()
         if [[ "$PER_COMPONENT" == "true" ]]; then
           args+=(--per-component)
@@ -31,11 +47,19 @@ runs:
         setup-doctor run "$README_PATH" --repo "$GITHUB_WORKSPACE" --yes \
           "${args[@]}" --report setup-doctor-report.md --format json \
           --output setup-doctor-results.json
+        code=$?
+        echo "report-path=setup-doctor-report.md" >> "$GITHUB_OUTPUT"
+        echo "results-path=setup-doctor-results.json" >> "$GITHUB_OUTPUT"
+        if [[ -f setup-doctor-results.json ]]; then
+          verdict=$(python -c 'import json; print(json.load(open("setup-doctor-results.json"))["verdict"])' 2>/dev/null || true)
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$code"
     - name: Upload setup-doctor report
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: setup-doctor-report
+        name: ${{ inputs.artifact-name }}
         path: |
           setup-doctor-report.md
           setup-doctor-results.json

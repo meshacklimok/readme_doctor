@@ -71,7 +71,7 @@ Pinned to a release tag:
     per-component: false
 ```
 
-The action runs the check, uploads the Markdown/JSON reports, and fails the job when setup does not pass. See `docs/action.md` for inputs, outputs, and exit codes.
+The action runs the check, uploads the Markdown/JSON reports, and fails the job when setup does not pass. See [docs/action.md](docs/action.md) for inputs, outputs, and exit codes.
 
 <!-- DEMO GIF PLACEHOLDER: add an optimized GIF (for example docs/demo.gif) showing a passing run. -->
 **Demo:** *[add a short GIF here]*

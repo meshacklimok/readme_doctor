@@ -1,0 +1,39 @@
+name: Action e2e
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Passing fixture
+        id: passing
+        uses: ./
+        with:
+          readme: tests/fixtures/passing/README.md
+          artifact-name: passing-setup-doctor-report
+
+      - name: Failing fixture (expected failure)
+        id: failing
+        continue-on-error: true
+        uses: ./
+        with:
+          readme: tests/fixtures/failing/README.md
+          artifact-name: failing-setup-doctor-report
+
+      - name: Check passing fixture
+        if: steps.passing.outcome != 'success'
+        run: |
+          echo "The passing fixture did not pass."
+          exit 1
+
+      - name: Check failing fixture
+        if: steps.failing.outcome != 'failure'
+        run: |
+          echo "The failing fixture did not fail as expected."
+          exit 1
