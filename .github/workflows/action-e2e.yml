@@ -26,6 +26,13 @@ jobs:
           readme: tests/fixtures/failing/README.md
           artifact-name: failing-setup-doctor-report
 
+      - name: Download failing fixture report
+        if: always() && steps.failing.outcome != 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: failing-setup-doctor-report
+          path: /tmp/failing-artifact
+
       - name: Check passing fixture
         if: steps.passing.outcome != 'success'
         run: |
@@ -33,7 +40,10 @@ jobs:
           exit 1
 
       - name: Check failing fixture
-        if: steps.failing.outcome != 'failure'
+        if: always()
         run: |
-          echo "The failing fixture did not fail as expected."
-          exit 1
+          if [ "${{ steps.failing.outcome }}" != "failure" ]; then
+            echo "The failing fixture did not fail as expected."
+            exit 1
+          fi
+          python -c 'import json; p=json.load(open("/tmp/failing-artifact/setup-doctor-results.json")); assert p["verdict"].startswith("README breaks at step 1"), p["verdict"]; assert any(s["status"] in {"FAIL","timeout"} for s in p["steps"])'
