@@ -5,16 +5,25 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "setup-doctor"
 version = "0.1.0"
-description = "Check README setup commands in disposable Docker containers."
+description = "Check README setup commands in disposable Linux containers and diagnose failures with rule-based guidance."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = [
+    "readme",
+    "setup",
+    "docker",
+    "documentation",
+    "ci",
+    "validation",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
-    "Operating System :: OS Independent",
+    "Operating System :: POSIX",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
@@ -23,6 +32,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Testing",
+    "Topic :: Documentation",
 ]
 dependencies = [
     "docker>=7.0",
@@ -36,6 +46,9 @@ dependencies = [
 Homepage = "https://github.com/meshacklimok/readme_doctor"
 Repository = "https://github.com/meshacklimok/readme_doctor"
 Issues = "https://github.com/meshacklimok/readme_doctor/issues"
+Documentation = "https://github.com/meshacklimok/readme_doctor#readme"
+Changelog = "https://github.com/meshacklimok/readme_doctor/blob/main/CHANGELOG.md"
+Security = "https://github.com/meshacklimok/readme_doctor/security/policy"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
