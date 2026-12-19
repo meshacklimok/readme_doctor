@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,3 +28,26 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest -o addopts="" -m docker
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check dist/*
+      - name: Check sdist for forbidden paths
+        run: |
+          if tar -tzf dist/*.tar.gz | grep -E '(^|/)(\.venv|__pycache__|\.pytest_cache|\.ruff_cache)|repos\.txt|report|\.pyc$|/home/'; then
+            echo "Forbidden paths found in sdist"
+            exit 1
+          fi
+      - name: Install wheel in a clean venv
+        run: |
+          python -m venv /tmp/setup-doctor-venv
+          /tmp/setup-doctor-venv/bin/python -m pip install --no-cache-dir dist/*.whl
+          /tmp/setup-doctor-venv/bin/setup-doctor --version
+          /tmp/setup-doctor-venv/bin/setup-doctor run --help >/dev/null
